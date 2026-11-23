@@ -3351,7 +3351,15 @@ async def cancel_run(
     # the update above already released it. The key stays on the row as the
     # record of what this run was about. A sandbox shared with other
     # conversations stays; only the run's own work is stopped in it.
-    if run.sandbox_id and run.sandbox_shared is not True:
+    if run.execution_claim:
+        # A governed run cancels as interrupt + delete of its conversation,
+        # never by stopping a bash command.
+        from openhands.automation.backends.governed import (
+            cancel_governed_conversation,
+        )
+
+        await cancel_governed_conversation(get_http_client(request), run)
+    elif run.sandbox_id and run.sandbox_shared is not True:
         from openhands.automation.config import get_settings
 
         settings = get_settings()
