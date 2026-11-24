@@ -36,6 +36,7 @@ from openhands.automation.auth import (
     require_permission,
 )
 from openhands.automation.backends import get_backend
+from openhands.automation.backends.governed import TRANSCRIPT_UNAVAILABLE
 from openhands.automation.config import get_config
 from openhands.automation.db import get_session, using_sqlite
 from openhands.automation.factory.card_options import sweep_removed_cards
@@ -185,6 +186,9 @@ from openhands.automation.utils.run_as import (
     verify_service_account,
 )
 from openhands.automation.utils.run_status_detail import (
+    RunStatusDetailKind,
+    RunStatusPhase,
+    make_run_status_detail,
     run_status_detail_from_callback_error,
 )
 from openhands.automation.utils.sandbox import cleanup_sandbox, pause_sandbox
@@ -396,6 +400,7 @@ async def create_automation(
         entrypoint=body.entrypoint,
         timeout=default_automation_timeout(body.timeout),
         keep_alive=body.keep_alive,
+        retain_transcript=body.retain_transcript,
         target_id=body.target_id,
         enabled=automation_state_enabled(state),
         state=state,
@@ -494,6 +499,7 @@ async def create_automation_from_plugin_spec(
         observability_associations=body.observability_associations,
         timeout=default_automation_timeout(body.timeout),
         keep_alive=keep_alive,
+        retain_transcript=body.retain_transcript,
     )
     await lock_factory_for_assignment(session, user.org_id, body.factory_id)
     session.add(automation)
@@ -3304,6 +3310,22 @@ async def cancel_run(
         )
 
     now = utcnow()
+    # A governed run's cancellation deletes its conversation, so its
+    # transcript is explicitly unavailable even when terminal runs retain it.
+    governed_cancel = bool(run.execution_claim)
+    cancel_status_detail = (
+        make_run_status_detail(
+            phase=RunStatusPhase.CLEANUP,
+            kind=RunStatusDetailKind.CLEANUP,
+            detail="Governed conversation deleted on cancellation",
+            transient=False,
+            source="automation_service",
+            operation="cancel_run",
+            code=TRANSCRIPT_UNAVAILABLE,
+        )
+        if governed_cancel
+        else None
+    )
     stmt = (
         update(AutomationRun)
         .where(
@@ -3316,7 +3338,7 @@ async def cancel_run(
             status=AutomationRunStatus.CANCELLED,
             completed_at=now,
             error_detail="Cancelled by user",
-            status_detail=None,
+            status_detail=cancel_status_detail,
             # A cancelled run never opens or continues its conversation, so it
             # gives up its subject in this same update, sandbox or not. Left
             # held, a run cancelled before it started would keep absorbing the
@@ -3351,7 +3373,7 @@ async def cancel_run(
     # the update above already released it. The key stays on the row as the
     # record of what this run was about. A sandbox shared with other
     # conversations stays; only the run's own work is stopped in it.
-    if run.execution_claim:
+    if governed_cancel:
         # A governed run cancels as interrupt + delete of its conversation,
         # never by stopping a bash command.
         from openhands.automation.backends.governed import (

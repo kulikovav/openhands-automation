@@ -47,6 +47,7 @@ from openhands.automation.outcome_values import (
 from openhands.automation.schemas import (
     ALL_HANDS_MODE_DESCRIPTION,
     FACTORY_ID_DESCRIPTION,
+    RETAIN_TRANSCRIPT_DESCRIPTION,
     RUN_AS_USER_ID_DESCRIPTION,
     VISIBILITY_DESCRIPTION,
     CronTrigger,
@@ -493,6 +494,9 @@ class CreatePluginSpecAutomationRequest(BaseModel):
     observability_associations: dict[str, str] | None = None
     timeout: int | None = None
     keep_alive: bool | None = None
+    retain_transcript: bool = Field(
+        default=True, description=RETAIN_TRANSCRIPT_DESCRIPTION
+    )
     template: TemplateProvenance | None = None
     enabled: bool = True
     state: PublicAutomationState | None = None
