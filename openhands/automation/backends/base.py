@@ -39,7 +39,7 @@ class ExecutionContext:
 
 @dataclass(frozen=True)
 class AutomationBundle:
-    """A script bundle a governed start carries into its sandbox.
+    """A bundle a governed start carries into its sandbox.
 
     ``tarball`` is the archive itself. It must never be logged or named in an
     error message; only its length may appear there.
@@ -71,8 +71,8 @@ class ConversationStart:
     # Hard ceiling in USD on the conversation's accumulated LLM cost, sent as
     # the start request's top-level ``max_budget_per_run``. None sends nothing.
     max_budget_per_run: float | None = None
-    # A governed target receives the run's script bundle here: the archive,
-    # its entrypoint and setup script, and the config rendered at creation.
+    # A governed target receives the run's bundle here: the archive, its
+    # entrypoint and setup script, and the template config it was created with.
     bundle: AutomationBundle | None = None
 
 
