@@ -1029,7 +1029,7 @@ async def _governed_plugin_sources(
     them, with two differences: a local source is refused, and ``secrets``
     resolves a private source from the target's own store, because the target
     is what fetches the plugin at run time. The config rides the start: the
-    target's agent server writes it as a private per-conversation file and
+    target's agent server writes it as a per-conversation file and
     names it in the conversation's ``AUTOMATION_CONFIG_PATH``, the variable the
     stock runner exports.
     """

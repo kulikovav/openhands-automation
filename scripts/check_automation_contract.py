@@ -2,12 +2,12 @@
 """Fail when a consumer of the automation contract drifts from its owner.
 
 The owner is ``openhands/automation/targets.py``, exported to
-``contracts/automation-contract.json`` and served by ``GET /v1/capabilities``.
-It is the only place the automation kinds, the default kinds, the bundle kinds
-and the `AUTOMATION_TARGETS` entry keys are defined. Each consumer keeps the
-values its runtime needs (a TypeScript setup map, a typed capability report, a
-typed plugin model, a play gate), so this checker reads those files and
-compares them with the owner.
+``contracts/automation-contract.json`` and served by
+``GET /api/automation/v1/capabilities``. It is the only place the automation
+kinds, the default kinds, the bundle kinds and the `AUTOMATION_TARGETS` entry
+keys are defined. Each consumer keeps the values its runtime needs (a TypeScript
+setup map, a typed capability report, a typed plugin model, a play gate), so this
+checker reads those files and compares them with the owner.
 
 Run beside the checkouts, from this repository:
 
@@ -15,7 +15,8 @@ Run beside the checkouts, from this repository:
 
 A missing checkout is an error: set ``--skip-missing`` to accept the gap.
 ``tests/test_automation_contract.py`` runs the same checks on copies of the
-real checkout files and proves each one refuses an added and a removed value.
+real checkout files and proves the Canvas and Ansible checks refuse an added
+and a removed value.
 """
 
 from __future__ import annotations
@@ -34,9 +35,8 @@ from openhands.automation.targets import automation_contract
 REPO = Path(__file__).resolve().parents[1]
 CONTRACT_PATH = REPO / "contracts" / "automation-contract.json"
 
-# The setup UI has no creation path for a script automation: a catalog entry
-# ships one as an uploaded tarball, which the service classifies as
-# custom_tarball. Every other kind must appear in the Canvas map.
+# The setup UI has no creation path for a script automation. Every other kind
+# must appear in the Canvas map.
 KINDS_NOT_CREATED_BY_SETUP = frozenset({"script"})
 
 
@@ -109,7 +109,7 @@ def _check_canvas(root: Path, contract: dict) -> list[str]:
 
 
 def _check_config_path_env(root: Path, contract: dict) -> list[str]:
-    """The agent server exports the same locator the stock runner exports."""
+    """The agent server names the locator the contract publishes."""
     path = (
         root
         / "openhands-agent-server"

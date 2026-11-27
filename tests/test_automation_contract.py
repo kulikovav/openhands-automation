@@ -75,7 +75,7 @@ def test_the_checked_in_contract_matches_its_owner():
 
 
 def test_the_real_checkouts_do_not_drift():
-    """Every checkout beside this one must agree with the contract."""
+    """Every checkout present beside this one must agree with the contract."""
     assert _checker().main(["--skip-missing"]) == 0
 
 
