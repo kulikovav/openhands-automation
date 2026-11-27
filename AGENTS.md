@@ -199,17 +199,26 @@ Important notes:
 
 ## Shared Automation Contract
 
-`openhands/automation/targets.py` owns the automation kinds, the default kinds, the bundle kinds and the `AUTOMATION_TARGETS` entry keys. It exports them as `contracts/automation-contract.json` and serves them on `GET /api/automation/v1/capabilities`.
+`openhands/automation/targets.py` owns the automation kinds, the default kinds, the bundle kinds, the `AUTOMATION_TARGETS` entry keys and the config-path variable; `openhands/automation/plugin_specs.py` owns the plugin-source keys. Both are exported together to `contracts/automation-contract.json`.
 
-Change a value in one place, then run `uv run python scripts/export_automation_contract.py`. The checked-in JSON is stale until it matches the module, and `tests/test_automation_contract.py` fails while it is stale.
+That JSON is the whole record. `GET /api/automation/v1/capabilities` serves four of its fields only: `automationKinds`, `defaultKinds`, `bundleKinds` and `targetEntryKeys`. The version, the required entry keys, the plugin-source keys and the config-path variable are checked from the JSON, not from the endpoint.
 
-The consumers keep the values their runtime needs: the Canvas creation-path map and capability type, the SDK plugin-source model, and the Ansible kind gate, registry entry and verify list. Check every checkout beside this one before landing a vocabulary change:
+Change a value in one place, then run `uv run python scripts/export_automation_contract.py`. The checked-in JSON is stale until it matches the modules, and `tests/test_automation_contract.py` fails while it is stale.
+
+The consumers keep the values their runtime needs:
+
+- Agent Canvas, in `src/utils/automation-targets.ts` (the creation-path map and the default-kind fallback) and `src/manifests/types.ts` (`DeploymentCapabilities`).
+- The SDK, in `openhands-sdk/openhands/sdk/plugin/types.py` and `clients/typescript/src/models/conversation.ts` (the `PluginSource` model).
+- The Ansible deployment, in `site.yml` (the kinds gate), `group_vars/all/agent_canvas.yml` (the `g1` registry entry) and `verify.yml` (the entry-key and bundle-kind lists).
+- The Agent Server, in `openhands-agent-server/openhands/agent_server/plugin_config.py` (the `CONFIG_PATH_ENV` name).
+
+Check every checkout beside this one before landing a vocabulary change:
 
 ```bash
 uv run python scripts/check_automation_contract.py
 ```
 
-The checker exits non-zero on a mismatch. In CI only this repository is checked out, so `tests/test_automation_contract.py` skips a missing consumer; run the full check on a workstation with all four checkouts.
+The checker exits non-zero on a mismatch. In CI only this repository is checked out, so `tests/test_automation_contract.py` runs each parser check against a minimal synthetic consumer shape and runs the real-checkout checks too when the siblings are present. Run the full check on a workstation with all four checkouts.
 
 ## Dispatch Pipeline
 
