@@ -1,22 +1,25 @@
 #!/usr/bin/env python3
 """Fail when a consumer of the automation contract drifts from its owner.
 
-The owner is ``openhands/automation/targets.py``, exported to
-``contracts/automation-contract.json`` and served by
-``GET /api/automation/v1/capabilities``. It is the only place the automation
-kinds, the default kinds, the bundle kinds and the `AUTOMATION_TARGETS` entry
-keys are defined. Each consumer keeps the values its runtime needs (a TypeScript
-setup map, a typed capability report, a typed plugin model, a play gate), so this
-checker reads those files and compares them with the owner.
+The owners are ``openhands/automation/targets.py`` for the kinds, the default
+kinds, the bundle kinds, the `AUTOMATION_TARGETS` entry keys and the config-path
+variable, and ``openhands/automation/plugin_specs.py`` for the plugin-source
+keys. They are exported together to ``contracts/automation-contract.json`` and
+served by ``GET /api/automation/v1/capabilities``. Each consumer keeps the
+values its runtime needs (a TypeScript setup map, a typed capability report, a
+typed plugin model, a play gate), so this checker reads those files and compares
+them with the owners.
 
 Run beside the checkouts, from this repository:
 
     uv run python scripts/check_automation_contract.py
 
-A missing checkout is an error: set ``--skip-missing`` to accept the gap.
-``tests/test_automation_contract.py`` runs the same checks on copies of the
-real checkout files and proves the Canvas and Ansible checks refuse an added
-and a removed value.
+A missing checkout is an error: set ``--skip-missing`` to accept the gap. That
+flag skips a consumer only when every error it reported is a missing file, so a
+missing file plus a real drift still fails. ``tests/test_automation_contract.py``
+runs the same checks on copies of the real checkout files, or on minimal
+synthetic shapes when a checkout is absent, and proves each check refuses an
+added and a removed value.
 """
 
 from __future__ import annotations
@@ -109,7 +112,12 @@ def _check_canvas(root: Path, contract: dict) -> list[str]:
 
 
 def _check_config_path_env(root: Path, contract: dict) -> list[str]:
-    """The agent server names the locator the contract publishes."""
+    """The agent server names the locator the contract publishes.
+
+    The server exports this variable only for a governed start whose plugin
+    config is non-empty: it writes one per-conversation copy and names that
+    copy. The name itself is what the contract pins.
+    """
     path = (
         root
         / "openhands-agent-server"
@@ -284,14 +292,20 @@ def main(argv: list[str] | None = None) -> int:
 
     failed = False
     for check in checks:
-        missing = [error for error in check.errors if error.startswith("missing ")]
-        if missing and args.skip_missing:
-            print(f"skip {check.name}: {missing[0]}")
+        errors = check.errors
+        # A skip is accepted only when the check found nothing but absent
+        # files. A missing file plus a real drift must still fail.
+        if (
+            errors
+            and args.skip_missing
+            and all(error.startswith("missing ") for error in errors)
+        ):
+            print(f"skip {check.name}: {errors[0]}")
             continue
-        if check.errors:
+        if errors:
             failed = True
             print(f"FAIL {check.name}")
-            for error in check.errors:
+            for error in errors:
                 print(f"  {error}")
         else:
             print(f"ok   {check.name}")
