@@ -26,8 +26,9 @@ from openhands.automation.utils.tarball_validation import parse_internal_upload_
 AutomationKind = Literal["prompt", "script", "plugin", "custom_tarball"]
 AUTOMATION_KINDS: Final[tuple[AutomationKind, ...]] = get_args(AutomationKind)
 
-# The contract version every consumer checks. Bump it when the kind vocabulary
-# or the target-entry keys change, so a consumer's gate fails on purpose.
+# The contract revision, bumped when the vocabulary or the target-entry keys
+# change. The checker compares the whole exported record, so a stale export
+# fails even when the version is unchanged.
 CONTRACT_VERSION: Final[int] = 1
 
 # The kinds a conversation start runs from a preset. The rest ride one bundle,
