@@ -199,7 +199,7 @@ Important notes:
 
 ## Shared Automation Contract
 
-`openhands/automation/targets.py` owns the automation kinds, the default kinds, the bundle kinds and the `AUTOMATION_TARGETS` entry keys. It exports them as `contracts/automation-contract.json` and serves them on `GET /v1/capabilities`.
+`openhands/automation/targets.py` owns the automation kinds, the default kinds, the bundle kinds and the `AUTOMATION_TARGETS` entry keys. It exports them as `contracts/automation-contract.json` and serves them on `GET /api/automation/v1/capabilities`.
 
 Change a value in one place, then run `uv run python scripts/export_automation_contract.py`. The checked-in JSON is stale until it matches the module, and `tests/test_automation_contract.py` fails while it is stale.
 
@@ -502,7 +502,7 @@ path gained is the catalog contract the presets already had:
   telemetry for free.
 - **Preflight**: `POST /v1/validate` accepts `"endpoint": "/v1"`. It validates
   the body, not the upload — `tarball_path` ownership is checked at creation.
-- **`customTarball`** in `GET /v1/capabilities` `features`, so an entry can
+- **`customTarball`** in `GET /api/automation/v1/capabilities` `features`, so an entry can
   require it and a client can tell whether a bundle card is runnable here.
 
 `CreateAutomationRequest` has no `repos`, so a bundle cannot ask the service to
