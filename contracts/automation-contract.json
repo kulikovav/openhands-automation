@@ -1,0 +1,41 @@
+{
+  "bundle_kinds": [
+    "script",
+    "custom_tarball"
+  ],
+  "config_path_env": "AUTOMATION_CONFIG_PATH",
+  "default_kinds": [
+    "prompt"
+  ],
+  "kinds": [
+    "prompt",
+    "script",
+    "plugin",
+    "custom_tarball"
+  ],
+  "plugin_source_keys": [
+    "config",
+    "ref",
+    "repo_path",
+    "source"
+  ],
+  "required_target_entry_keys": [
+    "agent_profile_id",
+    "api_key",
+    "id",
+    "name",
+    "url"
+  ],
+  "target_entry_keys": [
+    "agent_profile_id",
+    "api_key",
+    "capability",
+    "id",
+    "kinds",
+    "name",
+    "origin",
+    "policy_id",
+    "url"
+  ],
+  "version": 1
+}

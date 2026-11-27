@@ -197,6 +197,20 @@ Important notes:
 - Release-please PRs fail the required `unit-tests` check while their committed tree contains `.pr/`. Refresh the release PR by rerunning the latest `release` workflow on its target branch, then let the check rerun before merging.
 
 
+## Shared Automation Contract
+
+`openhands/automation/targets.py` owns the automation kinds, the default kinds, the bundle kinds and the `AUTOMATION_TARGETS` entry keys. It exports them as `contracts/automation-contract.json` and serves them on `GET /v1/capabilities`.
+
+Change a value in one place, then run `uv run python scripts/export_automation_contract.py`. The checked-in JSON is stale until it matches the module, and `tests/test_automation_contract.py` fails while it is stale.
+
+The consumers keep the values their runtime needs: the Canvas creation-path map and capability type, the SDK plugin-source model, and the Ansible kind gate, registry entry and verify list. Check every checkout beside this one before landing a vocabulary change:
+
+```bash
+uv run python scripts/check_automation_contract.py
+```
+
+The checker exits non-zero on a mismatch. In CI only this repository is checked out, so `tests/test_automation_contract.py` skips a missing consumer; run the full check on a workstation with all four checkouts.
+
 ## Dispatch Pipeline
 
 The dispatcher uses a **fire-and-forget** model. For each PENDING run:

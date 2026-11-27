@@ -191,6 +191,21 @@ class TestGetCapabilities:
         assert "governedTargets" in body["features"]
         assert "sk-target-secret-do-not-leak" not in response.text
 
+    async def test_the_capabilities_report_the_shared_kind_contract(
+        self, async_client, ready_deployment
+    ):
+        """A consumer reads the vocabulary from the endpoint, not a copy."""
+        from openhands.automation.targets import automation_contract
+
+        response = await async_client.get(CAPABILITIES_URL)
+
+        body = response.json()
+        contract = automation_contract()
+        assert body["automationKinds"] == contract["kinds"]
+        assert body["defaultKinds"] == contract["default_kinds"]
+        assert body["bundleKinds"] == contract["bundle_kinds"]
+        assert body["targetEntryKeys"] == contract["target_entry_keys"]
+
     async def test_configured_deployment_advertises_event_support(
         self, async_client, configured_deployment
     ):

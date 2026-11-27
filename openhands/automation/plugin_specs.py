@@ -1517,7 +1517,13 @@ def conversation_prompt(
     return prompt
 
 
-_PLUGIN_SOURCE_KEYS = frozenset({"source", "ref", "repo_path"})
+# The keys a start payload's plugin source carries, matching the agent server's
+# ``PluginSource``. ``config`` is the executable plugin's install-time
+# configuration, which only that source carries.
+PLUGIN_SOURCE_KEYS = frozenset({"source", "ref", "repo_path", "config"})
+# The subset every resolved source keeps; the executable plugin's caller
+# attaches ``config`` itself, after resolution.
+_PLUGIN_SOURCE_KEYS = PLUGIN_SOURCE_KEYS - {"config"}
 
 
 def _resolved_plugin_source(

@@ -45,7 +45,13 @@ from openhands.automation.providers import (
     verifier_schemes,
 )
 from openhands.automation.tags import normalize_tags
-from openhands.automation.targets import AutomationKind
+from openhands.automation.targets import (
+    AUTOMATION_KINDS,
+    BUNDLE_KINDS,
+    DEFAULT_KINDS,
+    TARGET_ENTRY_KEYS,
+    AutomationKind,
+)
 from openhands.automation.utils.cron import (
     validate_cron_schedule as validate_cron_schedule_value,
     validate_timezone_name,
@@ -1824,6 +1830,34 @@ class CapabilitiesResponse(_SetupContractModel):
         description=(
             "Git providers whose repositories a run clones with the user's "
             "token, as RepoSource provider names (github, gitlab, ...)."
+        ),
+    )
+    automation_kinds: list[str] = Field(
+        default_factory=lambda: list(AUTOMATION_KINDS),
+        description=(
+            "The automation kinds this service can classify and dispatch. One "
+            "contract owns the vocabulary; consumers compare against it."
+        ),
+    )
+    default_kinds: list[str] = Field(
+        default_factory=lambda: list(DEFAULT_KINDS),
+        description=(
+            "The kinds a target entry without `kinds` runs. A client must not "
+            "assume a larger default than the service applies."
+        ),
+    )
+    bundle_kinds: list[str] = Field(
+        default_factory=lambda: list(BUNDLE_KINDS),
+        description=(
+            "The kinds whose conversation start carries an automation bundle. "
+            "Each needs the target's automation_bundle_v1 capability."
+        ),
+    )
+    target_entry_keys: list[str] = Field(
+        default_factory=lambda: sorted(TARGET_ENTRY_KEYS),
+        description=(
+            "The keys an AUTOMATION_TARGETS entry may carry. Unknown keys "
+            "refuse service startup."
         ),
     )
 
