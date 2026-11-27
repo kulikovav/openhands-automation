@@ -26,9 +26,8 @@ from openhands.automation.utils.tarball_validation import parse_internal_upload_
 AutomationKind = Literal["prompt", "script", "plugin", "custom_tarball"]
 AUTOMATION_KINDS: Final[tuple[AutomationKind, ...]] = get_args(AutomationKind)
 
-# The contract revision, bumped when the vocabulary or the target-entry keys
-# change. The checker compares the whole exported record, so a stale export
-# fails even when the version is unchanged.
+# The contract revision. The checker compares the whole exported record, so a
+# stale export fails even when the version is unchanged.
 CONTRACT_VERSION: Final[int] = 1
 
 # The kinds a conversation start runs from a preset. The rest ride one bundle,
@@ -302,12 +301,13 @@ def automation_contract() -> dict[str, Any]:
 
     This module is the one owner. The contract is checked in as
     ``contracts/automation-contract.json`` and served by
-    ``GET /v1/capabilities``, so Canvas, the SDK and the deployment compare
-    against the same values instead of keeping unchecked copies.
+    ``GET /api/automation/v1/capabilities``, so Canvas, the SDK and the
+    deployment compare against the same values instead of keeping unchecked
+    copies.
 
     ``default_kinds`` is what a target without a ``kinds`` key runs, and
     ``bundle_kinds`` is the subset whose start carries a bundle. Both are
-    derived here so a consumer never repeats the rule.
+    exported so the checker can compare a consumer's copies.
     """
     # Imported here: plugin_specs imports the SDK, and targets loads with the
     # service configuration before those packages need to be ready.

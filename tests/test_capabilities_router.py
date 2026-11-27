@@ -194,7 +194,7 @@ class TestGetCapabilities:
     async def test_the_capabilities_report_the_shared_kind_contract(
         self, async_client, ready_deployment
     ):
-        """A consumer reads the vocabulary from the endpoint, not a copy."""
+        """The endpoint reports the owner's values."""
         from openhands.automation.targets import automation_contract
 
         response = await async_client.get(CAPABILITIES_URL)

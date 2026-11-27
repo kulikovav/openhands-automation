@@ -1834,17 +1834,11 @@ class CapabilitiesResponse(_SetupContractModel):
     )
     automation_kinds: list[str] = Field(
         default_factory=lambda: list(AUTOMATION_KINDS),
-        description=(
-            "The automation kinds this service can classify and dispatch. One "
-            "contract owns the vocabulary; consumers compare against it."
-        ),
+        description="The automation kinds this service can classify and dispatch.",
     )
     default_kinds: list[str] = Field(
         default_factory=lambda: list(DEFAULT_KINDS),
-        description=(
-            "The kinds a target entry without `kinds` runs. A client must not "
-            "assume a larger default than the service applies."
-        ),
+        description="The kinds a target entry without `kinds` runs.",
     )
     bundle_kinds: list[str] = Field(
         default_factory=lambda: list(BUNDLE_KINDS),
