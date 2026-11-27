@@ -26,11 +26,17 @@ from openhands.automation.utils.tarball_validation import parse_internal_upload_
 AutomationKind = Literal["prompt", "script", "plugin", "custom_tarball"]
 AUTOMATION_KINDS: Final[tuple[AutomationKind, ...]] = get_args(AutomationKind)
 
+# The contract version every consumer checks. Bump it when the kind vocabulary
+# or the target-entry keys change, so a consumer's gate fails on purpose.
+CONTRACT_VERSION: Final[int] = 1
+
 # The kinds a conversation start runs from a preset. The rest ride one bundle,
 # which the service builds from a stored upload: a custom tarball with an
 # external URL is refused at dispatch.
 STOCK_PRESET_KINDS: Final[tuple[AutomationKind, ...]] = ("prompt", "plugin")
 BUNDLE_KINDS: Final[tuple[AutomationKind, ...]] = ("script", "custom_tarball")
+# What a target entry without ``kinds`` runs.
+DEFAULT_KINDS: Final[tuple[AutomationKind, ...]] = ("prompt",)
 
 # Exactly these keys are allowed on an entry; anything else is a startup error.
 TARGET_ENTRY_KEYS: Final[frozenset[str]] = frozenset(
@@ -49,8 +55,13 @@ TARGET_ENTRY_KEYS: Final[frozenset[str]] = frozenset(
 _REQUIRED_ENTRY_KEYS: Final[frozenset[str]] = frozenset(
     {"id", "name", "url", "api_key", "agent_profile_id"}
 )
+REQUIRED_TARGET_ENTRY_KEYS: Final[frozenset[str]] = _REQUIRED_ENTRY_KEYS
 
 TARGET_FIELD: Final[str] = "target_id"
+# The variable a script runner reads its automation config path from. The stock
+# runner exports it, and the agent server exports the same name for a governed
+# start, so one script works on either path.
+CONFIG_PATH_ENV: Final[str] = "AUTOMATION_CONFIG_PATH"
 CODE_TARGET_UNAVAILABLE: Final[str] = "target_unavailable"
 CODE_TARGET_KIND_UNSUPPORTED: Final[str] = "target_kind_unsupported"
 # A shape the target's kind gate admits but a run can never execute.
@@ -80,7 +91,7 @@ class AutomationTarget:
 
     @property
     def allowed_kinds(self) -> tuple[AutomationKind, ...]:
-        return self.kinds if self.kinds is not None else ("prompt",)
+        return self.kinds if self.kinds is not None else DEFAULT_KINDS
 
 
 def _origin_of(url: str) -> str:
@@ -283,6 +294,34 @@ def validate_target_selection(
     if message is not None:
         raise target_field_error(field, CODE_TARGET_KIND_UNSUPPORTED, message)
     return target
+
+
+def automation_contract() -> dict[str, Any]:
+    """The canonical automation vocabulary and target-entry keys.
+
+    This module is the one owner. The contract is checked in as
+    ``contracts/automation-contract.json`` and served by
+    ``GET /v1/capabilities``, so Canvas, the SDK and the deployment compare
+    against the same values instead of keeping unchecked copies.
+
+    ``default_kinds`` is what a target without a ``kinds`` key runs, and
+    ``bundle_kinds`` is the subset whose start carries a bundle. Both are
+    derived here so a consumer never repeats the rule.
+    """
+    # Imported here: plugin_specs imports the SDK, and targets loads with the
+    # service configuration before those packages need to be ready.
+    from openhands.automation.plugin_specs import PLUGIN_SOURCE_KEYS
+
+    return {
+        "version": CONTRACT_VERSION,
+        "kinds": list(AUTOMATION_KINDS),
+        "default_kinds": list(DEFAULT_KINDS),
+        "bundle_kinds": list(BUNDLE_KINDS),
+        "target_entry_keys": sorted(TARGET_ENTRY_KEYS),
+        "required_target_entry_keys": sorted(REQUIRED_TARGET_ENTRY_KEYS),
+        "plugin_source_keys": sorted(PLUGIN_SOURCE_KEYS),
+        "config_path_env": CONFIG_PATH_ENV,
+    }
 
 
 def validate_run_shape(
