@@ -18,8 +18,9 @@ Scheduled and event-driven automation execution for OpenHands Cloud. This servic
   `["prompt"]`); unknown keys fail startup. Unset or empty means no targets and
   legacy behavior. A plugin start carries the automation's stored `config`: a
   conversation runner's rendered arguments already include its values, and a
-  governed start writes a per-conversation copy for a script runner,
-  named in the conversation's `AUTOMATION_CONFIG_PATH`.
+  governed start on a local workspace with non-empty config writes a
+  per-conversation copy, named in the conversation's `AUTOMATION_CONFIG_PATH`.
+  Empty config writes nothing.
 
 For a direct callback example, see [Teams outgoing webhooks](docs/teams-webhooks.md),
 including source admission, API setup and acknowledgement behavior.

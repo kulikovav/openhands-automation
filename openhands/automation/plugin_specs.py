@@ -60,6 +60,7 @@ from openhands.automation.schemas import (
     require_service_account_for_all_hands,
     validate_command_string,
 )
+from openhands.automation.targets import CONFIG_PATH_ENV
 from openhands.automation.utils.conversation_budget import (
     max_budget_per_run_field,
 )
@@ -1496,7 +1497,7 @@ def runtime_metadata_env(work_dir: str) -> dict[str, str]:
     """Where a run finds the runtime files its tarball unpacks in ``work_dir``."""
     work_dir = work_dir.rstrip("/") or "/workspace/project"
     return {
-        "AUTOMATION_CONFIG_PATH": f"{work_dir}/.automation/config.json",
+        CONFIG_PATH_ENV: f"{work_dir}/.automation/config.json",
         "AUTOMATION_EXECUTION_SPEC_PATH": f"{work_dir}/.automation/execution.json",
         "AUTOMATION_REQUIRED_PLUGINS_PATH": f"{work_dir}/.automation/plugins.json",
     }
@@ -1618,8 +1619,8 @@ def conversation_prompt(
 # ``PluginSource``. ``config`` is the executable plugin's install-time
 # configuration, which only that source carries.
 PLUGIN_SOURCE_KEYS = frozenset({"source", "ref", "repo_path", "config"})
-# The subset every resolved source keeps; the executable plugin's caller
-# attaches ``config`` itself, after resolution.
+# The subset every resolved source keeps. A caller attaches ``config`` to the
+# first, executable entry after resolution, and never to a runtime plugin.
 _PLUGIN_SOURCE_KEYS = PLUGIN_SOURCE_KEYS - {"config"}
 
 
@@ -1650,7 +1651,9 @@ def plugin_start_sources(
     ``source`` is the executable plugin; ``plugins`` are sources that already
     carry a ref, a spec's stored pins or a preset's plugins. The start payload
     and the runner's ``plugins_config.json`` both name plugins this way, so one
-    payload has one semantic.
+    payload has one semantic. No entry carries ``config``: a governed caller
+    may add it to the first entry afterwards, and only the executable source
+    carries it.
     """
     resolved: list[Mapping[str, Any]] = []
     if source is not None:
