@@ -726,7 +726,9 @@ class TestGovernedBundles:
         assert bundle["tarball_b64"] == base64.b64encode(BUNDLE_BYTES).decode("ascii")
         env = dict(bundle["env"])
         assert env["AUTOMATION_RUN_ID"] == str(run.id)
-        assert env["AUTOMATION_AGENT_PROFILE_ID"] == PROFILE_ID
+        # No profile id rides the env: it would name a profile on the target
+        # server, which the sandbox-internal agent server does not hold.
+        assert "AUTOMATION_AGENT_PROFILE_ID" not in env
         event = json.loads(env["AUTOMATION_EVENT_PAYLOAD"])
         assert event["trigger"] == "cron"
         assert bundle["secret_env"] == {}
@@ -759,12 +761,10 @@ class TestGovernedBundles:
         assert bundle["config"] == {}
         assert bundle["tarball_b64"] == base64.b64encode(BUNDLE_BYTES).decode("ascii")
         assert "AUTOMATION_RUN_ID" in bundle["env"]
-        # The target's configured profile reaches the entrypoint env, the
-        # same profile the governed conversation launches with.
-        assert (
-            bundle["env"]["AUTOMATION_AGENT_PROFILE_ID"]
-            == "0a1b2c3d-0000-4000-8000-000000000042"
-        )
+        # The target's profile id must not reach the entrypoint env: the
+        # worker's AGENT_SERVER_URL is the sandbox-internal agent server,
+        # whose profile store does not hold the target server's ids.
+        assert "AUTOMATION_AGENT_PROFILE_ID" not in bundle["env"]
         assert bundle["secret_env"] == {}
 
     async def test_a_target_without_the_bundle_capability_fails_closed(
