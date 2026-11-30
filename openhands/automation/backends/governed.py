@@ -1030,7 +1030,7 @@ async def _governed_plugin_sources(
     resolves a private source from the target's own store, because the target
     is what fetches the plugin at run time. Non-empty config rides the start:
     the target's agent server writes it as a per-conversation file and names it
-    in the conversation's ``AUTOMATION_CONFIG_PATH``, the variable the stock
+    in the terminal tool's ``AUTOMATION_CONFIG_PATH``, the variable the stock
     runner exports. Empty config adds nothing, and no file is written.
     """
     spec = automation.plugin_spec

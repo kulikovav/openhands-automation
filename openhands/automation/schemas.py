@@ -1844,7 +1844,7 @@ class CapabilitiesResponse(_SetupContractModel):
         default_factory=lambda: list(BUNDLE_KINDS),
         description=(
             "The kinds whose conversation start carries an automation bundle. "
-            "Each needs the target's automation_bundle_v1 capability."
+            "Each needs the target's bundle capability, `BUNDLE_CAPABILITY`."
         ),
     )
     target_entry_keys: list[str] = Field(

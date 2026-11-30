@@ -1522,8 +1522,7 @@ def conversation_prompt(
 # ``PluginSource``. ``config`` is the executable plugin's install-time
 # configuration, which only that source carries.
 PLUGIN_SOURCE_KEYS = frozenset({"source", "ref", "repo_path", "config"})
-# The subset every resolved source keeps. A caller attaches ``config`` to the
-# first, executable entry after resolution, and never to a runtime plugin.
+# The subset every resolved source keeps.
 _PLUGIN_SOURCE_KEYS = PLUGIN_SOURCE_KEYS - {"config"}
 
 
