@@ -43,6 +43,7 @@ from openhands.automation.targets import resolve_target
 from openhands.automation.utils.tarball_validation import build_internal_url
 from openhands.automation.utils.time import utcnow
 from openhands.automation.watchdog import reconcile_governed_runs
+from openhands.sdk.automation import AUTOMATION_ID_TAG, AUTOMATION_RUN_ID_TAG
 from tests.private_git_server import PrivateGitServer, SecretStoreServer, make_bare_repo
 
 
@@ -395,6 +396,30 @@ class TestDispatchOnce:
         assert stored.status_detail["code"] == "target_kind_unsupported"
         assert stored.execution_claim is None
         assert server.requests == []
+
+
+class TestSharedMemory:
+    async def test_the_start_tags_the_run_and_prefixes_the_task_with_memory(
+        self, async_session_factory, targets_env
+    ):
+        run = await make_run(async_session_factory)
+        server = FakeGovernedServer(async_session_factory, run.id)
+
+        async with server.client() as client:
+            await dispatch(run, async_session_factory, client)
+
+        [payload] = server.payloads
+        # The governed server mints the conversation's memory token from
+        # these tags, so both must travel on the start payload.
+        assert payload["tags"] == {
+            AUTOMATION_ID_TAG: str(run.automation_id),
+            AUTOMATION_RUN_ID_TAG: str(run.id),
+        }
+        text = payload["initial_message"]["content"][0]["text"]
+        assert text.startswith("## Shared memory")
+        assert "This run belongs to automation" in text
+        assert str(run.automation_id) in text
+        assert text.endswith("Do the thing")
 
 
 class TestStartFailureDetail:
