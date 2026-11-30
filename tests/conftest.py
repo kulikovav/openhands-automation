@@ -284,6 +284,51 @@ async def agent_profiles_api(
     clear_agent_profile_cache()
 
 
+class LocalAgentProfilesApi:
+    """The local Agent Server's agent profile list, as a local-mode test sees it."""
+
+    def __init__(self) -> None:
+        self.profile_id = "0a1b2c3d-0000-4000-8000-000000000002"
+        # The caller reaches the service with a session key, which the service
+        # forwards to the Agent Server for the profile lookup.
+        self.caller_key = {"X-Session-API-Key": "caller-session-key"}
+        # What the Agent Server answers the lookup with; a test replaces it to
+        # misbehave.
+        self.profile_name = "agent-default"
+        self.response = httpx.Response(
+            200,
+            json={"profiles": [{"id": self.profile_id, "name": self.profile_name}]},
+        )
+        self.requests: list[httpx.Request] = []
+
+    def respond(self, request: httpx.Request) -> httpx.Response:
+        if request.method != "GET" or request.url.path != "/api/agent-profiles":
+            return httpx.Response(404)
+        self.requests.append(request)
+        return self.response
+
+
+@pytest.fixture
+async def local_agent_profiles_api(
+    async_client, monkeypatch
+) -> AsyncGenerator[LocalAgentProfilesApi, None]:
+    """Local mode, with the Agent Server serving one agent profile."""
+    from openhands.automation.config import clear_config_cache
+    from openhands.automation.utils.model_profiles import clear_agent_profile_cache
+
+    monkeypatch.setenv("AUTOMATION_AGENT_SERVER_URL", "http://agent-server.test")
+    clear_config_cache()
+    clear_agent_profile_cache()
+    api = LocalAgentProfilesApi()
+    await app.state.http_client.aclose()
+    app.state.http_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(api.respond)
+    )
+    yield api
+    clear_config_cache()
+    clear_agent_profile_cache()
+
+
 class EnterpriseApi:
     """The enterprise service API's membership lookup, as a cloud-mode test sees it.
 

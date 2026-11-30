@@ -880,33 +880,37 @@ class TestAutomationVisibility:
 class TestCreateAutomation:
     """Tests for POST /v1 endpoint."""
 
-    async def test_profile_round_trip(self, async_client, local_mode):
-        selected, replacement = uuid.uuid4(), uuid.uuid4()
+    async def test_profile_round_trip(self, async_client, local_agent_profiles_api):
+        selected = local_agent_profiles_api.profile_id
+        auth = local_agent_profiles_api.caller_key
         response = await async_client.post(
             "/api/automation/v1",
             json={
                 "name": "Independent reviewer",
-                "agent_profile_id": str(selected),
+                "agent_profile_id": selected,
                 "trigger": {"type": "cron", "schedule": "*/5 * * * *"},
                 "tarball_path": "s3://bucket/reviewer.tar.gz",
                 "entrypoint": "python3 main.py",
             },
+            headers=auth,
         )
         assert response.status_code == 201
         data = response.json()
-        assert data["agent_profile_id"] == str(selected)
+        assert data["agent_profile_id"] == selected
         path = "/api/automation/v1/" + data["id"]
         changed = await async_client.patch(
-            path, json={"agent_profile_id": str(replacement)}
+            path, json={"agent_profile_id": str(uuid.uuid4())}, headers=auth
         )
-        assert changed.status_code == 200
-        assert changed.json()["agent_profile_id"] == str(replacement)
-        cleared = await async_client.patch(path, json={"agent_profile_id": None})
+        assert changed.status_code == 422
+        assert "not found" in changed.json()["detail"]
+        cleared = await async_client.patch(
+            path, json={"agent_profile_id": None}, headers=auth
+        )
         assert cleared.status_code == 200
         assert cleared.json()["agent_profile_id"] is None
         assert (await async_client.get(path)).json()["agent_profile_id"] is None
         invalid = await async_client.patch(
-            path, json={"agent_profile_id": "missing-profile"}
+            path, json={"agent_profile_id": "missing-profile"}, headers=auth
         )
         assert invalid.status_code == 422
 
@@ -1725,6 +1729,85 @@ class TestAgentProfileInCloudMode:
             f"/api/automation/v1/{created.json()['id']}",
             json={"agent_profile_id": str(uuid.uuid4())},
             headers=agent_profiles_api.caller_auth,
+        )
+
+        assert response.status_code == 422
+        assert "not found" in response.json()["detail"]
+
+
+class TestAgentProfileInLocalMode:
+    """A profile selected where runs resolve it on the service's Agent Server."""
+
+    async def test_create_accepts_a_profile_the_agent_server_lists(
+        self, async_client, local_agent_profiles_api
+    ):
+        response = await async_client.post(
+            "/api/automation/v1",
+            json={
+                **PROFILE_AUTOMATION,
+                "agent_profile_id": local_agent_profiles_api.profile_id,
+            },
+            headers=local_agent_profiles_api.caller_key,
+        )
+
+        assert response.status_code == 201
+        assert (
+            response.json()["agent_profile_id"] == local_agent_profiles_api.profile_id
+        )
+        # The profile is looked up on the Agent Server, with the caller's key.
+        [lookup] = local_agent_profiles_api.requests
+        assert (
+            lookup.headers["x-session-api-key"]
+            == local_agent_profiles_api.caller_key["X-Session-API-Key"]
+        )
+
+    async def test_create_rejects_a_profile_the_agent_server_does_not_list(
+        self, async_client, local_agent_profiles_api
+    ):
+        """The caller configured through a backend with its own profile store,
+        so it picked an id the runs agent server never resolves. Stored as-is,
+        the first run died on a 404 deep in the runner's get_secrets."""
+        response = await async_client.post(
+            "/api/automation/v1",
+            json={**PROFILE_AUTOMATION, "agent_profile_id": str(uuid.uuid4())},
+            headers=local_agent_profiles_api.caller_key,
+        )
+
+        assert response.status_code == 422
+        assert "not found" in response.json()["detail"]
+
+    async def test_create_reports_an_unreachable_agent_server_as_a_bad_gateway(
+        self, async_client, local_agent_profiles_api
+    ):
+        local_agent_profiles_api.response = httpx.Response(500)
+
+        response = await async_client.post(
+            "/api/automation/v1",
+            json={
+                **PROFILE_AUTOMATION,
+                "agent_profile_id": local_agent_profiles_api.profile_id,
+            },
+            headers=local_agent_profiles_api.caller_key,
+        )
+
+        assert response.status_code == 502
+
+    async def test_update_rejects_a_profile_the_agent_server_does_not_list(
+        self, async_client, local_agent_profiles_api
+    ):
+        created = await async_client.post(
+            "/api/automation/v1",
+            json={
+                **PROFILE_AUTOMATION,
+                "agent_profile_id": local_agent_profiles_api.profile_id,
+            },
+            headers=local_agent_profiles_api.caller_key,
+        )
+
+        response = await async_client.patch(
+            f"/api/automation/v1/{created.json()['id']}",
+            json={"agent_profile_id": str(uuid.uuid4())},
+            headers=local_agent_profiles_api.caller_key,
         )
 
         assert response.status_code == 422
