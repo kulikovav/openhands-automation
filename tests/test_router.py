@@ -1754,7 +1754,8 @@ class TestAgentProfileInLocalMode:
         assert (
             response.json()["agent_profile_id"] == local_agent_profiles_api.profile_id
         )
-        # The profile is looked up on the Agent Server, with the caller's key.
+        # The lookup must carry the caller's credential, not one minted by
+        # this service.
         [lookup] = local_agent_profiles_api.requests
         assert (
             lookup.headers["x-session-api-key"]
@@ -1764,9 +1765,12 @@ class TestAgentProfileInLocalMode:
     async def test_create_rejects_a_profile_the_agent_server_does_not_list(
         self, async_client, local_agent_profiles_api
     ):
-        """The caller configured through a backend with its own profile store,
-        so it picked an id the runs agent server never resolves. Stored as-is,
-        the first run died on a 404 deep in the runner's get_secrets."""
+        """An id from another backend's profile store, which the run never
+        resolves.
+
+        Stored unchecked, the first run failed with a 404 as the runner read
+        the profile's secrets.
+        """
         response = await async_client.post(
             "/api/automation/v1",
             json={**PROFILE_AUTOMATION, "agent_profile_id": str(uuid.uuid4())},
@@ -1776,7 +1780,7 @@ class TestAgentProfileInLocalMode:
         assert response.status_code == 422
         assert "not found" in response.json()["detail"]
 
-    async def test_create_reports_an_unreachable_agent_server_as_a_bad_gateway(
+    async def test_create_reports_a_bad_agent_server_answer_as_a_bad_gateway(
         self, async_client, local_agent_profiles_api
     ):
         local_agent_profiles_api.response = httpx.Response(500)
@@ -1791,6 +1795,29 @@ class TestAgentProfileInLocalMode:
         )
 
         assert response.status_code == 502
+
+    async def test_create_refuses_a_keyless_caller_when_no_service_key_exists(
+        self, async_client, local_agent_profiles_api, monkeypatch
+    ):
+        """A Bearer or cookie caller cannot have its credential forwarded to
+        the Agent Server, which only honors the session key.
+
+        With no configured service key to fall back to, the write is refused
+        rather than sent with a credential the Agent Server will reject.
+        """
+        monkeypatch.delenv("AUTOMATION_AGENT_SERVER_API_KEY", raising=False)
+
+        response = await async_client.post(
+            "/api/automation/v1",
+            json={
+                **PROFILE_AUTOMATION,
+                "agent_profile_id": local_agent_profiles_api.profile_id,
+            },
+            headers={"Authorization": "Bearer local-api-key"},
+        )
+
+        assert response.status_code == 503
+        assert local_agent_profiles_api.requests == []
 
     async def test_update_rejects_a_profile_the_agent_server_does_not_list(
         self, async_client, local_agent_profiles_api
