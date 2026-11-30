@@ -45,6 +45,7 @@ ANSIBLE = _sibling("ansible-openhands", "AUTOMATION_CONTRACT_ANSIBLE")
 CANVAS_TARGETS = "src/utils/automation-targets.ts"
 CANVAS_TYPES = "src/manifests/types.ts"
 SDK_PLUGIN_TYPES = "openhands-sdk/openhands/sdk/plugin/types.py"
+SDK_TS_MODEL = "clients/typescript/src/models/conversation.ts"
 SDK_CLIENT_TYPES = "clients/typescript/src/models/conversation.ts"
 SDK_PLUGIN_CONFIG = "openhands-agent-server/openhands/agent_server/plugin_config.py"
 ANSIBLE_SITE = "site.yml"
@@ -384,6 +385,40 @@ def test_an_ansible_bundle_kind_list_that_drifts_is_refused(tmp_path):
 
     assert len(errors) == 1
     assert errors[0].startswith("verify.yml calls ['script'] bundle kinds, not")
+
+
+def test_a_canvas_map_without_its_marker_fails_without_a_traceback(tmp_path):
+    """A renamed or dropped marker is a FAIL line, not an uncaught ValueError."""
+    root = _canvas_root(tmp_path)
+    _replace(
+        root / CANVAS_TARGETS,
+        "const CREATION_PATH_KINDS",
+        "const CREATION_PATH_KIND_MAP",
+    )
+    _replace(
+        root / CANVAS_TYPES,
+        "export interface DeploymentCapabilities {",
+        "export interface DeploymentCapabilitiesV2 {",
+    )
+
+    errors = _checker()._check_canvas(root, automation_contract())
+
+    assert any("CREATION_PATH_KINDS" in error for error in errors)
+    assert any("DeploymentCapabilities" in error for error in errors)
+
+
+def test_an_sdk_typescript_model_without_its_marker_fails_cleanly(tmp_path):
+    """A renamed TS PluginSource interface is reported, not raised."""
+    root = _sdk_root(tmp_path)
+    _replace(
+        root / SDK_TS_MODEL,
+        "export interface PluginSource {",
+        "export interface PluginSourceV2 {",
+    )
+
+    errors = _checker()._check_sdk(root, automation_contract())
+
+    assert any("has no PluginSource interface" in error for error in errors)
 
 
 def test_skip_missing_accepts_a_consumer_with_no_files(tmp_path):

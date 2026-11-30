@@ -16,10 +16,12 @@ Run beside the checkouts, from this repository:
 
 A missing checkout is an error: set ``--skip-missing`` to accept the gap. That
 flag skips a consumer only when every error it reported is a missing file, so a
-missing file plus a real drift still fails. ``tests/test_automation_contract.py``
-runs the same checks on copies of the real checkout files, or on minimal
-synthetic shapes when a checkout is absent, and proves each check refuses an
-added and a removed value.
+missing file plus a real drift still fails. Every check fails with an error
+string: a consumer that drops a shape a check reads is reported like any other
+drift, rather than raising a traceback out of the checker.
+``tests/test_automation_contract.py`` runs the same checks on copies of the real
+checkout files, or on minimal synthetic shapes when a checkout is absent, and
+proves each check refuses an added and a removed value.
 """
 
 from __future__ import annotations
@@ -57,6 +59,20 @@ def _quoted(text: str) -> set[str]:
     return set(re.findall(r'"([^"]+)"', text))
 
 
+def _block_after(text: str, marker: str, terminator: str) -> str | None:
+    """The text from ``marker`` to the next ``terminator``, or None.
+
+    A consumer can drop or rename the shape a check reads. Returning None lets
+    the caller report that as a plain failure; ``str.index`` would raise a
+    traceback out of a checker whose contract is a readable FAIL line.
+    """
+    start = text.find(marker)
+    if start < 0:
+        return None
+    end = text.find(terminator, start)
+    return None if end < 0 else text[start:end]
+
+
 def _snake_to_camel(key: str) -> str:
     head, *tail = key.split("_")
     return head + "".join(part.title() for part in tail)
@@ -68,15 +84,21 @@ def _check_canvas(root: Path, contract: dict) -> list[str]:
     if not path.is_file():
         return [f"missing {path}"]
     text = _read(path)
-    start = text.index("const CREATION_PATH_KINDS")
-    block = text[start : text.index("};", start)]
-    used = _quoted(block)
-    errors = [
-        f"Canvas uses unknown kind {kind!r}"
-        for kind in sorted(used - set(contract["kinds"]))
-    ]
-    missing = set(contract["kinds"]) - used - KINDS_NOT_CREATED_BY_SETUP
-    errors.extend(f"Canvas does not offer kind {kind!r}" for kind in sorted(missing))
+    errors: list[str] = []
+    used: set[str] = set()
+    block = _block_after(text, "const CREATION_PATH_KINDS", "};")
+    if block is None:
+        errors.append(f"{path} has no CREATION_PATH_KINDS block")
+    else:
+        used = _quoted(block)
+        errors.extend(
+            f"Canvas uses unknown kind {kind!r}"
+            for kind in sorted(used - set(contract["kinds"]))
+        )
+        missing = set(contract["kinds"]) - used - KINDS_NOT_CREATED_BY_SETUP
+        errors.extend(
+            f"Canvas does not offer kind {kind!r}" for kind in sorted(missing)
+        )
 
     fallback = re.search(r"target\.kinds \?\? \[([^\]]*)\]", text)
     if fallback is None:
@@ -93,10 +115,10 @@ def _check_canvas(root: Path, contract: dict) -> list[str]:
         errors.append(f"missing {types}")
         return errors
     interface = _read(types)
-    start = interface.index("export interface DeploymentCapabilities {")
-    end = re.search(r"\n\}", interface[start:])
-    assert end is not None, "DeploymentCapabilities has no closing brace"
-    block = interface[start : start + end.start()]
+    block = _block_after(interface, "export interface DeploymentCapabilities {", "\n}")
+    if block is None:
+        errors.append(f"{types} has no DeploymentCapabilities interface")
+        return errors
     served = (
         "automation_kinds",
         "default_kinds",
@@ -149,7 +171,10 @@ def _check_sdk(root: Path, contract: dict) -> list[str]:
     if not python_model.is_file():
         errors.append(f"missing {python_model}")
     else:
-        tree = ast.parse(_read(python_model))
+        try:
+            tree = ast.parse(_read(python_model))
+        except SyntaxError as exc:
+            return [*errors, f"{python_model} is not valid Python: {exc.msg}"]
         fields = set()
         for node in tree.body:
             if not (isinstance(node, ast.ClassDef) and node.name == "PluginSource"):
@@ -178,17 +203,19 @@ def _check_sdk(root: Path, contract: dict) -> list[str]:
         errors.append(f"missing {typescript_model}")
     else:
         text = _read(typescript_model)
-        start = text.index("export interface PluginSource {")
-        block = text[start : text.index("}", start)]
-        keys = set(re.findall(r"^  ([a-z_]+)\??:", block, re.MULTILINE))
-        errors.extend(
-            f"the TS PluginSource models unknown key {key!r}"
-            for key in sorted(keys - expected)
-        )
-        errors.extend(
-            f"the TS PluginSource does not model {key!r}"
-            for key in sorted(expected - keys)
-        )
+        block = _block_after(text, "export interface PluginSource {", "}")
+        if block is None:
+            errors.append(f"{typescript_model} has no PluginSource interface")
+        else:
+            keys = set(re.findall(r"^  ([a-z_]+)\??:", block, re.MULTILINE))
+            errors.extend(
+                f"the TS PluginSource models unknown key {key!r}"
+                for key in sorted(keys - expected)
+            )
+            errors.extend(
+                f"the TS PluginSource does not model {key!r}"
+                for key in sorted(expected - keys)
+            )
     return errors
 
 
@@ -263,7 +290,10 @@ def _check_ansible(root: Path, contract: dict) -> list[str]:
 def _check_contract_file(contract: dict) -> list[str]:
     if not CONTRACT_PATH.is_file():
         return [f"missing {CONTRACT_PATH}; run scripts/export_automation_contract.py"]
-    recorded = json.loads(_read(CONTRACT_PATH))
+    try:
+        recorded = json.loads(_read(CONTRACT_PATH))
+    except json.JSONDecodeError as exc:
+        return [f"{CONTRACT_PATH} is not valid JSON: {exc.msg}"]
     if recorded != contract:
         return [f"{CONTRACT_PATH} is stale; run scripts/export_automation_contract.py"]
     return []
