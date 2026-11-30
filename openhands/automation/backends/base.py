@@ -38,13 +38,17 @@ class AutomationBundle:
     """A bundle a governed start carries into its sandbox.
 
     ``tarball`` is the archive itself. It must never be logged or named in an
-    error message; only its length may appear there.
+    error message; only its length may appear there. ``env`` is non-secret run
+    context for the entrypoint's process; ``secret_env`` maps env names to
+    keys of the start's ``secrets``, which the target resolves in process.
     """
 
     entrypoint: str
     setup_script_path: str | None
     config: dict[str, Any]
     tarball: bytes
+    env: dict[str, str] = field(default_factory=dict)
+    secret_env: dict[str, str] = field(default_factory=dict)
 
     def to_payload(self) -> dict[str, Any]:
         """The start payload's ``bundle``: every field, with the archive encoded.

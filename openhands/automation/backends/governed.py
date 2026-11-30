@@ -21,9 +21,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import uuid
 from collections.abc import Collection, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as dataclasses_replace
 from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Any, Final, Protocol
@@ -113,8 +114,15 @@ SERVER_INFO_PATH: Final[str] = "/server_info"
 REPOSITORIES_CAPABILITY: Final[str] = "conversation_repositories_v1"
 # A server without this capability would run the task without the script.
 BUNDLE_CAPABILITY: Final[str] = "automation_bundle_v1"
+# A server without this capability would run the bundle without the entrypoint
+# env this service demands, so its worker starts keyless; refuse instead.
+BUNDLE_ENV_CAPABILITY: Final[str] = "automation_bundle_env_v1"
 # A server without this capability would run the task without the plugin.
 PLUGINS_CAPABILITY: Final[str] = "conversation_plugins_v1"
+
+# A secret name bash can export verbatim. Names outside it cannot become the
+# env keys the bundle's entrypoint reads.
+_ENV_NAME_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 _RUNTIME_MISSING_STATUSES: Final[frozenset[str]] = frozenset(
     {"missing", "ownership_lost", "error"}
@@ -209,14 +217,30 @@ class ExecutionClaim:
     target_url: str
     conversation_id: str
     claimed_at: str
+    # The bash command id the confirmed start answered for the bundle
+    # entrypoint, when the target reported one. The reconciler scopes its
+    # exit-code read to this id.
+    entrypoint_command_id: str | None = None
+    # Whether this start carries a bundle whose target reports command ids.
+    # With the flag set, a claim that lost its command id (a crash between
+    # the start and the recording, or an ack that never answered one) fails
+    # the run instead of completing it unverified. Without it, the target
+    # predates the report and the run keeps finishing on its conversation
+    # state alone.
+    entrypoint_expected: bool = False
 
     def to_dict(self) -> dict[str, str]:
-        return {
+        claim: dict[str, str] = {
             "target_id": self.target_id,
             "target_url": self.target_url,
             "conversation_id": self.conversation_id,
             "claimed_at": self.claimed_at,
         }
+        if self.entrypoint_command_id is not None:
+            claim["entrypoint_command_id"] = self.entrypoint_command_id
+        if self.entrypoint_expected:
+            claim["entrypoint_expected"] = "true"
+        return claim
 
     @classmethod
     def from_dict(cls, value: dict[str, Any] | None) -> ExecutionClaim | None:
@@ -227,6 +251,12 @@ class ExecutionClaim:
             target_url=str(value["target_url"]),
             conversation_id=str(value["conversation_id"]),
             claimed_at=str(value["claimed_at"]),
+            entrypoint_command_id=(
+                str(value["entrypoint_command_id"])
+                if value.get("entrypoint_command_id") is not None
+                else None
+            ),
+            entrypoint_expected=value.get("entrypoint_expected") == "true",
         )
 
 
@@ -234,6 +264,8 @@ async def claim_execution(
     session_factory: async_sessionmaker[AsyncSession],
     run: AutomationRun,
     target: AutomationTarget,
+    *,
+    entrypoint_expected: bool = False,
 ) -> ExecutionClaim | None:
     """Write the run's execution claim with one conditional UPDATE.
 
@@ -241,12 +273,17 @@ async def claim_execution(
     a duplicate dispatch) gets the recorded claim back and reuses its
     conversation id; it never mints a new one. Returns None only when the run
     is no longer RUNNING and has no claim.
+
+    ``entrypoint_expected`` is recorded before the start so the claim's view
+    of the start survives a crash: a bundle start whose command id never
+    arrives fails at reconciliation instead of completing unverified.
     """
     claim = ExecutionClaim(
         target_id=target.id,
         target_url=target.url,
         conversation_id=governed_conversation_id_for(run.id),
         claimed_at=utcnow().isoformat(),
+        entrypoint_expected=entrypoint_expected,
     )
     async with session_factory() as session:
         result = await session.execute(
@@ -291,6 +328,38 @@ async def record_started_conversation(
         await session.commit()
     if result.rowcount:
         run.conversation_id = conversation_id
+    return bool(result.rowcount)
+
+
+async def record_entrypoint_command_id(
+    session_factory: async_sessionmaker[AsyncSession],
+    run: AutomationRun,
+    command_id: str,
+) -> bool:
+    """Write the confirmed start's entrypoint command id onto the claim.
+
+    Only the claim is touched: the claim is the run's execution record. A
+    crash between the start and this write leaves the claim without the id
+    while it still records that one was expected, so the reconciler fails
+    the run rather than completing it unverified.
+    """
+    recorded = run.execution_claim
+    claim = ExecutionClaim.from_dict(recorded)
+    if claim is None:
+        return False
+    updated = dataclasses_replace(claim, entrypoint_command_id=command_id)
+    async with session_factory() as session:
+        result = await session.execute(
+            update(AutomationRun)
+            .where(
+                AutomationRun.id == run.id,
+                AutomationRun.status == AutomationRunStatus.RUNNING,
+            )
+            .values(execution_claim=updated.to_dict())
+        )
+        await session.commit()
+    if result.rowcount:
+        run.execution_claim = updated.to_dict()
     return bool(result.rowcount)
 
 
@@ -369,6 +438,18 @@ class StartOutcome:
     error: str | None = None
     code: str | None = None
     status_code: int | None = None
+    # The bash command id the start answered for the bundle entrypoint, when
+    # the target reports one. Ambiguous or refused starts carry None.
+    entrypoint_command_id: str | None = None
+
+
+@dataclass(frozen=True)
+class EntrypointOutcome:
+    """A governed bundle entrypoint's terminal outcome."""
+
+    exit_code: int
+    stdout: str = ""
+    stderr: str = ""
 
 
 # Bounds for the names a refused start reports. The body itself is never kept:
@@ -655,6 +736,31 @@ class GovernedConversationBackend(ExecutionBackend):
                     f"not advertise {BUNDLE_CAPABILITY}"
                 ),
             )
+        if start.bundle is not None and not await self._advertises(
+            client, BUNDLE_ENV_CAPABILITY
+        ):
+            raise TargetCapabilityError(
+                "bundle_env_unsupported",
+                (
+                    "Target cannot deliver the run's bundle env: it does "
+                    f"not advertise {BUNDLE_ENV_CAPABILITY}"
+                ),
+            )
+        if start.bundle is not None:
+            # Every secret whose name bash can export reaches the entrypoint
+            # under its own name: the target resolves the value in process,
+            # so no secret ride the start payload. A name bash cannot
+            # export stays unreferenced here rather than refusing the run,
+            # and so does a name the bundle's own env already claims: the
+            # run context wins, and a shared name would refuse the start.
+            start.bundle = dataclasses_replace(
+                start.bundle,
+                secret_env={
+                    name: name
+                    for name in secrets
+                    if _ENV_NAME_RE.fullmatch(name) and name not in start.bundle.env
+                },
+            )
         return PreparedStart(secrets=secrets, repositories=repositories)
 
     async def start_conversation(
@@ -723,9 +829,14 @@ class GovernedConversationBackend(ExecutionBackend):
             return StartOutcome(ambiguous=True, error=str(exc) or type(exc).__name__)
 
         if response.status_code in (200, 201):
-            body_id = str((response.json() or {}).get("id") or "")
+            body = response.json() or {}
+            body_id = str(body.get("id") or "")
             if body_id.lower() == claim.conversation_id.lower():
-                return StartOutcome(confirmed=True, status_code=response.status_code)
+                return StartOutcome(
+                    confirmed=True,
+                    status_code=response.status_code,
+                    entrypoint_command_id=_entrypoint_command_id(body),
+                )
             return StartOutcome(
                 ambiguous=True,
                 error="Start acknowledgement named no matching conversation id",
@@ -858,6 +969,54 @@ class GovernedConversationBackend(ExecutionBackend):
                 detail=f"Execution runtime is {runtime_status!r}",
             )
         return ConversationState(kind="running")
+
+    async def fetch_entrypoint_outcome(
+        self,
+        client: httpx.AsyncClient,
+        conversation_id: str,
+        command_id: str,
+    ) -> EntrypointOutcome | None:
+        """The entrypoint's terminal outcome, or None while it is unknown.
+
+        The read is scoped to the conversation's own bash events and to the
+        recorded command id, so no other command's output can answer for the
+        entrypoint. None covers a transport error, a non-200, and an output
+        with no exit code yet: the caller retries on its next pass, and the
+        run timeout bounds the wait.
+        """
+        target = self._require_target()
+        url = (
+            f"{target.url}/api/conversations/{conversation_id}/bash/bash_events/search"
+        )
+        try:
+            response = await client.get(
+                url,
+                headers=self._headers(),
+                timeout=SECRETS_TIMEOUT_SECONDS,
+                params={
+                    "kind__eq": "BashOutput",
+                    "command_id__eq": command_id,
+                    "sort_order": "TIMESTAMP_DESC",
+                    "limit": 1,
+                },
+            )
+        except httpx.HTTPError:
+            return None
+        if response.status_code != 200:
+            return None
+        items = (response.json() or {}).get("items") or []
+        if not isinstance(items, list) or not items:
+            return None
+        output = items[0]
+        exit_code = output.get("exit_code")
+        if exit_code is None:
+            # The command is still running.
+            return None
+        return EntrypointOutcome(
+            exit_code=int(exit_code),
+            stdout=str(output.get("stdout") or ""),
+            stderr=str(output.get("stderr") or ""),
+        )
 
     async def interrupt(self, client: httpx.AsyncClient, conversation_id: str) -> None:
         target = self._require_target()
@@ -1142,7 +1301,9 @@ async def _fail_dispatch(
 
 async def _governed_conversation_start(
     automation: Automation,
+    run: AutomationRun,
     kind: AutomationKind,
+    agent_profile_id: str | None,
     session_factory: async_sessionmaker[AsyncSession],
     backend: GovernedConversationBackend,
     client: httpx.AsyncClient,
@@ -1240,6 +1401,7 @@ async def _governed_conversation_start(
         setup_script_path=automation.setup_script_path,
         config=_governed_bundle_config(automation),
         tarball=with_current_preset_runner(stored_tarball),
+        env=_governed_bundle_env(automation, run, agent_profile_id),
     )
     logger.info(
         "Governed bundle prepared (%d bytes)",
@@ -1247,6 +1409,38 @@ async def _governed_conversation_start(
         extra=log_ctx(),
     )
     return start
+
+
+def _governed_bundle_env(
+    automation: Automation, run: AutomationRun, agent_profile_id: str | None
+) -> dict[str, str]:
+    """The run context the governed start hands the bundle's entrypoint.
+
+    The core of what the local executor exports beside the entrypoint: what
+    ran (ids) and why (the event payload); its callback and observability
+    keys stay local-only. Credentials are deliberately absent — the target
+    injects its own, and secrets arrive by reference.
+    """
+    # Imported here: the dispatcher imports this module, and the payload
+    # builder lives beside the executor that owns the contract.
+    from openhands.automation.dispatcher import _build_event_payload
+
+    env: dict[str, str] = {
+        "AUTOMATION_EVENT_PAYLOAD": json.dumps(_build_event_payload(automation, run)),
+        "AUTOMATION_ID": str(automation.id),
+        "AUTOMATION_RUN_ID": str(run.id),
+    }
+    if agent_profile_id:
+        # The target's profile, the one the governed conversation itself
+        # launches with: the entrypoint's worker picks the same one.
+        env["AUTOMATION_AGENT_PROFILE_ID"] = str(agent_profile_id)
+    return env
+
+
+def _entrypoint_command_id(body: Mapping[str, Any]) -> str | None:
+    """The start response's entrypoint command id, when it carries one."""
+    value = body.get("automation_entrypoint_command_id")
+    return str(value) if value else None
 
 
 async def _execute_governed_run(
@@ -1314,7 +1508,15 @@ async def _execute_governed_run(
         return
 
     start = await _governed_conversation_start(
-        automation, kind, session_factory, backend, client, fail, log_ctx
+        automation,
+        run,
+        kind,
+        target.agent_profile_id,
+        session_factory,
+        backend,
+        client,
+        fail,
+        log_ctx,
     )
     if start is None:
         return
@@ -1335,7 +1537,12 @@ async def _execute_governed_run(
         )
         return
 
-    claim = await claim_execution(session_factory, run, target)
+    claim = await claim_execution(
+        session_factory,
+        run,
+        target,
+        entrypoint_expected=start.bundle is not None,
+    )
     if claim is None:
         logger.info(
             "Run left RUNNING before its claim; nothing to start", extra=log_ctx()
@@ -1348,6 +1555,10 @@ async def _execute_governed_run(
     if outcome.confirmed:
         # The response named the exact claimed UUID: only now is it recorded.
         await record_started_conversation(session_factory, run, claim.conversation_id)
+        if outcome.entrypoint_command_id is not None:
+            await record_entrypoint_command_id(
+                session_factory, run, outcome.entrypoint_command_id
+            )
         await update_run_timeout_at(
             session_factory,
             run.id,

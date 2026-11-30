@@ -1,6 +1,7 @@
 """Governed dispatch: one conversation per run, reconciled by identity."""
 
 import base64
+import dataclasses
 import json
 import logging
 import uuid
@@ -23,6 +24,7 @@ from openhands.automation.backends.governed import (
     cancel_governed_conversation,
     claim_execution,
     governed_conversation_id_for,
+    record_entrypoint_command_id,
     release_conversation,
 )
 from openhands.automation.config import ServiceSettings, clear_config_cache
@@ -138,6 +140,17 @@ class FakeGovernedServer:
         self.secret_body: object = _UNSET
         self.capabilities: list[str] = ["conversation_repositories_v1"]
         self.payloads: list[dict] = []
+        # The bash events the conversation's entrypoint wrote, as the
+        # conversation-scoped search route answers them: command id ->
+        # list of BashOutput dicts (the last carries the exit code).
+        self.bash_outputs: dict[str, list[dict]] = {}
+        # When set, the bash-events search answers this status with this
+        # raw body, to exercise the reconciler's tolerance of a malformed
+        # response.
+        self.bash_search_raw: tuple[int, str] | None = None
+        # The entrypoint command id a create ack reports. A string is echoed
+        # verbatim; None keeps the ack silent, as a pre-report target.
+        self.ack_entrypoint_command_id: str | None = None
 
     def client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(transport=httpx.MockTransport(self.handle))
@@ -178,12 +191,17 @@ class FakeGovernedServer:
                 raise httpx.ReadTimeout("connection dropped", request=request)
             replay = conversation_id in self.conversations
             self.conversations.add(conversation_id)
+            ack_body = {"id": conversation_id}
+            if self.ack_entrypoint_command_id is not None:
+                ack_body["automation_entrypoint_command_id"] = (
+                    self.ack_entrypoint_command_id
+                )
             if self.create_acks:
                 ack = self.create_acks.pop(0)
                 if ack == "mismatch":
                     return httpx.Response(201, json={"id": str(uuid.uuid4())})
                 body = (
-                    {"id": conversation_id}
+                    dict(ack_body)
                     if ack in (200, 201)
                     else (
                         self.create_error_body
@@ -192,7 +210,18 @@ class FakeGovernedServer:
                     )
                 )
                 return httpx.Response(ack, json=body)
-            return httpx.Response(200 if replay else 201, json={"id": conversation_id})
+            return httpx.Response(200 if replay else 201, json=ack_body)
+
+        if method == "GET" and path.endswith("/bash/bash_events/search"):
+            if self.bash_search_raw is not None:
+                status, body = self.bash_search_raw
+                return httpx.Response(status, content=body)
+            command_id = request.url.params.get("command_id__eq")
+            items = [
+                dict(output) for output in self.bash_outputs.get(command_id or "", [])
+            ]
+            # The newest output first, as TIMESTAMP_DESC answers.
+            return httpx.Response(200, json={"items": items[::-1]})
 
         if method == "GET" and path.startswith("/api/conversations/"):
             conversation_id = path.rsplit("/", 1)[-1]
@@ -684,18 +713,23 @@ class TestGovernedBundles:
             entrypoint="python3 main.py",
         )
         server = FakeGovernedServer(async_session_factory, run.id)
-        server.capabilities = ["automation_bundle_v1"]
+        server.capabilities = ["automation_bundle_v1", "automation_bundle_env_v1"]
 
         async with server.client() as client:
             await dispatch(run, async_session_factory, client)
 
         [payload] = server.payloads
-        assert payload["bundle"] == {
-            "entrypoint": "python3 main.py",
-            "setup_script_path": None,
-            "config": {"label": "nightly"},
-            "tarball_b64": base64.b64encode(BUNDLE_BYTES).decode("ascii"),
-        }
+        bundle = dict(payload["bundle"])
+        assert bundle["entrypoint"] == "python3 main.py"
+        assert bundle["setup_script_path"] is None
+        assert bundle["config"] == {"label": "nightly"}
+        assert bundle["tarball_b64"] == base64.b64encode(BUNDLE_BYTES).decode("ascii")
+        env = dict(bundle["env"])
+        assert env["AUTOMATION_RUN_ID"] == str(run.id)
+        assert env["AUTOMATION_AGENT_PROFILE_ID"] == PROFILE_ID
+        event = json.loads(env["AUTOMATION_EVENT_PAYLOAD"])
+        assert event["trigger"] == "cron"
+        assert bundle["secret_env"] == {}
         assert "plugins" not in payload
         stored = await reload_run(async_session_factory, run.id)
         assert stored.conversation_id == governed_conversation_id_for(run.id)
@@ -713,18 +747,25 @@ class TestGovernedBundles:
             setup_script_path="setup.sh",
         )
         server = FakeGovernedServer(async_session_factory, run.id)
-        server.capabilities = ["automation_bundle_v1"]
+        server.capabilities = ["automation_bundle_v1", "automation_bundle_env_v1"]
 
         async with server.client() as client:
             await dispatch(run, async_session_factory, client)
 
         [payload] = server.payloads
-        assert payload["bundle"] == {
-            "entrypoint": "bash run.sh",
-            "setup_script_path": "setup.sh",
-            "config": {},
-            "tarball_b64": base64.b64encode(BUNDLE_BYTES).decode("ascii"),
-        }
+        bundle = dict(payload["bundle"])
+        assert bundle["entrypoint"] == "bash run.sh"
+        assert bundle["setup_script_path"] == "setup.sh"
+        assert bundle["config"] == {}
+        assert bundle["tarball_b64"] == base64.b64encode(BUNDLE_BYTES).decode("ascii")
+        assert "AUTOMATION_RUN_ID" in bundle["env"]
+        # The target's configured profile reaches the entrypoint env, the
+        # same profile the governed conversation launches with.
+        assert (
+            bundle["env"]["AUTOMATION_AGENT_PROFILE_ID"]
+            == "0a1b2c3d-0000-4000-8000-000000000042"
+        )
+        assert bundle["secret_env"] == {}
 
     async def test_a_target_without_the_bundle_capability_fails_closed(
         self, async_session_factory, targets_env, tarball_store
@@ -750,6 +791,84 @@ class TestGovernedBundles:
         assert stored.execution_claim is None
         assert server.posts("/api/conversations") == 0
 
+    async def test_a_target_without_the_env_capability_fails_closed(
+        self, async_session_factory, targets_env, tarball_store
+    ):
+        """The run's entrypoint env is required, not best-effort."""
+        tarball_store.read.return_value = BUNDLE_BYTES
+        tarball_path = await store_upload(async_session_factory, BUNDLE_BYTES)
+        run = await make_run(
+            async_session_factory,
+            preset_metadata={"template": {"id": "bundle", "version": "1.0.0"}},
+            tarball_path=tarball_path,
+        )
+        server = FakeGovernedServer(async_session_factory, run.id)
+        server.capabilities = ["automation_bundle_v1"]
+
+        async with server.client() as client:
+            await dispatch(run, async_session_factory, client)
+
+        stored = await reload_run(async_session_factory, run.id)
+        assert stored.status == AutomationRunStatus.FAILED
+        assert stored.status_detail["code"] == "bundle_env_unsupported"
+        assert stored.execution_claim is None
+        assert server.posts("/api/conversations") == 0
+
+    async def test_exportable_secret_names_reach_the_bundle_as_secret_env(
+        self, async_session_factory, targets_env, tarball_store
+    ):
+        """A secret the target holds becomes the entrypoint env it names."""
+        tarball_store.read.return_value = BUNDLE_BYTES
+        tarball_path = await store_upload(async_session_factory, BUNDLE_BYTES)
+        run = await make_run(
+            async_session_factory,
+            preset_metadata={"template": {"id": "bundle", "version": "1.0.0"}},
+            tarball_path=tarball_path,
+        )
+        server = FakeGovernedServer(async_session_factory, run.id)
+        server.capabilities = ["automation_bundle_v1", "automation_bundle_env_v1"]
+        server.secrets = [
+            {"name": "GITHUB_TOKEN"},
+            {"name": "gitlab_token"},
+            {"name": "AUTOMATION_RUN_ID"},
+            {"name": "not a bash name"},
+        ]
+
+        async with server.client() as client:
+            await dispatch(run, async_session_factory, client)
+
+        [payload] = server.payloads
+        # A secret named like the bundle's own run context stays
+        # unreferenced: mapping it would collide with AUTOMATION_RUN_ID
+        # in the bundle's env and refuse the start.
+        assert payload["bundle"]["secret_env"] == {
+            "GITHUB_TOKEN": "GITHUB_TOKEN",
+            "gitlab_token": "gitlab_token",
+        }
+
+    async def test_a_confirmed_start_records_the_entrypoint_command_id(
+        self, async_session_factory, targets_env, tarball_store
+    ):
+        tarball_store.read.return_value = BUNDLE_BYTES
+        tarball_path = await store_upload(async_session_factory, BUNDLE_BYTES)
+        run = await make_run(
+            async_session_factory,
+            preset_metadata={"template": {"id": "bundle", "version": "1.0.0"}},
+            tarball_path=tarball_path,
+        )
+        command_id = str(uuid.uuid4())
+        server = FakeGovernedServer(async_session_factory, run.id)
+        server.capabilities = ["automation_bundle_v1", "automation_bundle_env_v1"]
+        server.ack_entrypoint_command_id = command_id
+
+        async with server.client() as client:
+            await dispatch(run, async_session_factory, client)
+
+        stored = await reload_run(async_session_factory, run.id)
+        claim = ExecutionClaim.from_dict(stored.execution_claim)
+        assert claim is not None
+        assert claim.entrypoint_command_id == command_id
+
     async def test_a_url_tarball_is_refused_before_the_claim(
         self, async_session_factory, targets_env
     ):
@@ -759,7 +878,7 @@ class TestGovernedBundles:
             tarball_path="https://example.com/bundle.tar.gz",
         )
         server = FakeGovernedServer(async_session_factory, run.id)
-        server.capabilities = ["automation_bundle_v1"]
+        server.capabilities = ["automation_bundle_v1", "automation_bundle_env_v1"]
 
         async with server.client() as client:
             await dispatch(run, async_session_factory, client)
@@ -824,7 +943,7 @@ class TestGovernedBundles:
             tarball_path=tarball_path,
         )
         server = FakeGovernedServer(async_session_factory, run.id)
-        server.capabilities = ["automation_bundle_v1"]
+        server.capabilities = ["automation_bundle_v1", "automation_bundle_env_v1"]
 
         async with server.client() as client:
             await dispatch(run, async_session_factory, client)
@@ -1225,6 +1344,189 @@ class TestReconcileByState:
         assert stored.status_detail is not None
         assert stored.status_detail["code"] == "release_failed"
         assert claim.conversation_id in server.conversations
+
+    async def test_a_nonzero_entrypoint_exit_fails_the_run(
+        self, async_session_factory, targets_env
+    ):
+        """A finished conversation whose entrypoint exited 1 is not green."""
+        run, claim = await self._claimed_run(async_session_factory)
+        command_id = str(uuid.uuid4())
+        claim = ExecutionClaim.from_dict(run.execution_claim)
+        assert claim is not None
+        await record_entrypoint_command_id(async_session_factory, run, command_id)
+        server = FakeGovernedServer(async_session_factory, run.id)
+        server.conversations.add(claim.conversation_id)
+        server.records[claim.conversation_id] = (
+            200,
+            {"id": claim.conversation_id, "execution_status": "finished"},
+        )
+        server.bash_outputs[command_id] = [
+            {
+                "command_id": command_id,
+                "exit_code": 1,
+                "stderr": "KeyError: 'SESSION_API_KEY'",
+            }
+        ]
+
+        async with server.client() as client:
+            marked = await reconcile_governed_runs(async_session_factory, client=client)
+
+        assert marked == 1
+        stored = await reload_run(async_session_factory, run.id)
+        assert stored.status == AutomationRunStatus.FAILED
+        assert stored.error_detail is not None
+        assert "exited with code 1" in stored.error_detail
+        assert "SESSION_API_KEY" in stored.error_detail
+        assert stored.status_detail is not None
+        assert stored.status_detail["code"] == "entrypoint_exit"
+        assert stored.status_detail["transient"] is False
+        # A failed run still releases its conversation.
+        assert ("DELETE", f"/api/conversations/{claim.conversation_id}/runtime") in (
+            server.requests
+        )
+
+    async def test_a_zero_entrypoint_exit_stays_completed(
+        self, async_session_factory, targets_env
+    ):
+        run, claim = await self._claimed_run(async_session_factory)
+        command_id = str(uuid.uuid4())
+        claim = ExecutionClaim.from_dict(run.execution_claim)
+        assert claim is not None
+        await record_entrypoint_command_id(async_session_factory, run, command_id)
+        server = FakeGovernedServer(async_session_factory, run.id)
+        server.conversations.add(claim.conversation_id)
+        server.records[claim.conversation_id] = (
+            200,
+            {"id": claim.conversation_id, "execution_status": "finished"},
+        )
+        server.bash_outputs[command_id] = [
+            {"command_id": command_id, "exit_code": 0, "stdout": "done\n"}
+        ]
+
+        async with server.client() as client:
+            marked = await reconcile_governed_runs(async_session_factory, client=client)
+
+        assert marked == 1
+        stored = await reload_run(async_session_factory, run.id)
+        assert stored.status == AutomationRunStatus.COMPLETED
+        assert stored.status_detail is not None
+        assert stored.status_detail["code"] == "transcript_retained"
+
+    async def test_a_running_entrypoint_defers_the_terminal_mark(
+        self, async_session_factory, targets_env
+    ):
+        """A finished conversation whose entrypoint still runs stays RUNNING."""
+        run, claim = await self._claimed_run(async_session_factory)
+        command_id = str(uuid.uuid4())
+        claim = ExecutionClaim.from_dict(run.execution_claim)
+        assert claim is not None
+        await record_entrypoint_command_id(async_session_factory, run, command_id)
+        server = FakeGovernedServer(async_session_factory, run.id)
+        server.conversations.add(claim.conversation_id)
+        server.records[claim.conversation_id] = (
+            200,
+            {"id": claim.conversation_id, "execution_status": "finished"},
+        )
+        # No bash output at all: the command has not finished.
+
+        async with server.client() as client:
+            marked = await reconcile_governed_runs(async_session_factory, client=client)
+
+        assert marked == 0
+        stored = await reload_run(async_session_factory, run.id)
+        assert stored.status == AutomationRunStatus.RUNNING
+        # Nothing was released while the run is still in flight.
+        assert server.released == []
+        assert server.deleted == []
+
+    async def test_a_claim_without_a_command_id_finishes_on_state_alone(
+        self, async_session_factory, targets_env
+    ):
+        """A target that predates the report keeps the old behavior."""
+        run, claim = await self._claimed_run(async_session_factory)
+        server = FakeGovernedServer(async_session_factory, run.id)
+        server.conversations.add(claim.conversation_id)
+        server.records[claim.conversation_id] = (
+            200,
+            {"id": claim.conversation_id, "execution_status": "finished"},
+        )
+
+        async with server.client() as client:
+            marked = await reconcile_governed_runs(async_session_factory, client=client)
+
+        assert marked == 1
+        stored = await reload_run(async_session_factory, run.id)
+        assert stored.status == AutomationRunStatus.COMPLETED
+        # No bash-events search was made: there is no id to scope one to.
+        assert all(
+            "/bash/bash_events/search" not in path for _, path in server.requests
+        )
+
+    async def test_a_lost_command_id_fails_the_run_on_a_bundled_start(
+        self, async_session_factory, targets_env
+    ):
+        """A bundle start whose command id never landed cannot go green."""
+        run, claim = await self._claimed_run(async_session_factory)
+        # Simulate the crash window: the claim says an entrypoint was
+        # expected, but its command id was never recorded.
+        recorded = ExecutionClaim.from_dict(run.execution_claim)
+        assert recorded is not None
+        patched = dataclasses.replace(recorded, entrypoint_expected=True)
+        async with async_session_factory() as session:
+            await session.execute(
+                update(AutomationRun)
+                .where(AutomationRun.id == run.id)
+                .values(execution_claim=patched.to_dict())
+            )
+            await session.commit()
+        server = FakeGovernedServer(async_session_factory, run.id)
+        server.conversations.add(claim.conversation_id)
+        server.records[claim.conversation_id] = (
+            200,
+            {"id": claim.conversation_id, "execution_status": "finished"},
+        )
+
+        async with server.client() as client:
+            marked = await reconcile_governed_runs(async_session_factory, client=client)
+
+        assert marked == 1
+        stored = await reload_run(async_session_factory, run.id)
+        assert stored.status == AutomationRunStatus.FAILED
+        assert stored.error_detail is not None
+        assert "never recorded" in stored.error_detail
+        assert stored.status_detail is not None
+        assert stored.status_detail["code"] == "entrypoint_unverified"
+        # A failed run still releases its conversation.
+        assert claim.conversation_id in server.released
+
+    async def test_one_malformed_bash_output_does_not_starve_the_batch(
+        self, async_session_factory, targets_env
+    ):
+        """A run whose outcome read raises keeps its peers reconcilable."""
+        run, claim = await self._claimed_run(async_session_factory)
+        command_id = str(uuid.uuid4())
+        await record_entrypoint_command_id(async_session_factory, run, command_id)
+        peer, peer_claim = await self._claimed_run(async_session_factory)
+        peer_command_id = str(uuid.uuid4())
+        await record_entrypoint_command_id(async_session_factory, peer, peer_command_id)
+        server = FakeGovernedServer(async_session_factory, run.id)
+        for conversation_id in (claim.conversation_id, peer_claim.conversation_id):
+            server.conversations.add(conversation_id)
+            server.records[conversation_id] = (
+                200,
+                {"id": conversation_id, "execution_status": "finished"},
+            )
+        server.bash_search_raw = (200, "not-json")
+
+        async with server.client() as client:
+            marked = await reconcile_governed_runs(async_session_factory, client=client)
+
+        # The malformed read left its run RUNNING, but the pass continued.
+        assert marked == 0
+        stored = await reload_run(async_session_factory, run.id)
+        assert stored.status == AutomationRunStatus.RUNNING
+        peer_stored = await reload_run(async_session_factory, peer.id)
+        assert peer_stored.status == AutomationRunStatus.RUNNING
 
     async def test_error_maps_to_failed_with_detail(
         self, async_session_factory, targets_env

@@ -26,7 +26,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
 from uuid import UUID
 
 import httpx
@@ -632,8 +632,18 @@ async def reconcile_governed_runs(
                 .all()
             )
         for run in runs:
-            if await _reconcile_governed_run(session_factory, run, client):
-                marked += 1
+            try:
+                if await _reconcile_governed_run(session_factory, run, client):
+                    marked += 1
+            except Exception:
+                # One run's malformed response must not abort the pass for
+                # the runs behind it: the batch is oldest-first, so the
+                # aborting run would lead every pass until its timeout. It
+                # stays RUNNING and is retried on the next pass.
+                logger.exception(
+                    "Governed reconcile failed for run %s; continuing the pass",
+                    run.id,
+                )
     finally:
         if owns_client:
             await client.aclose()
@@ -726,6 +736,67 @@ async def _reconcile_governed_run(
         return False
 
     if state.kind == "completed":
+        # The conversation finished; the entrypoint it dispatched may not
+        # have. The timeout and unreachable-target branches above end the
+        # run before this gate by design: a run out of time or without its
+        # target fails regardless of its entrypoint. Everything else is
+        # judged here, the last check before COMPLETED.
+        if claim.entrypoint_command_id is not None:
+            outcome = await backend.fetch_entrypoint_outcome(
+                client, claim.conversation_id, claim.entrypoint_command_id
+            )
+            if outcome is None:
+                # Still running, or the outcome is not readable yet: the
+                # conversation is finished but the run is not.
+                logger.info(
+                    "Governed conversation finished; entrypoint %s still "
+                    "has no terminal outcome",
+                    claim.entrypoint_command_id,
+                    extra=extra,
+                )
+                return False
+            if outcome.exit_code != 0:
+                await _fail_governed_run(
+                    session_factory,
+                    run,
+                    client,
+                    backend,
+                    claim,
+                    retain_transcript=retain_transcript,
+                    detail=(
+                        f"Automation entrypoint exited with code "
+                        f"{outcome.exit_code}"
+                        + _entrypoint_tail(outcome.stderr, outcome.stdout)
+                    ),
+                    code="entrypoint_exit",
+                    kind=RunStatusDetailKind.EXECUTION_ERROR,
+                    extra=extra,
+                )
+                return True
+        elif claim.entrypoint_expected:
+            # The start carried a bundle and the target advertises the env
+            # contract, so its ack should have reported a command id. The id
+            # never reached the claim — a crash between the start and the
+            # recording, or an ack that answered none. The entrypoint may
+            # well have failed; a run that cannot be verified cannot go
+            # green. Targets that predate the report carry no flag and keep
+            # finishing on their conversation state alone.
+            await _fail_governed_run(
+                session_factory,
+                run,
+                client,
+                backend,
+                claim,
+                retain_transcript=retain_transcript,
+                detail=(
+                    "The entrypoint command id was never recorded; the "
+                    "entrypoint outcome cannot be verified"
+                ),
+                code="entrypoint_unverified",
+                kind=RunStatusDetailKind.EXECUTION_ERROR,
+                extra=extra,
+            )
+            return True
         # Release first so the COMPLETED run records what the release kept.
         outcome = await release_conversation(
             client, backend, claim, retain_transcript=retain_transcript
@@ -762,26 +833,68 @@ async def _reconcile_governed_run(
         "policy_denied": RunStatusDetailKind.AUTH,
         "target_unavailable": RunStatusDetailKind.ENVIRONMENT_UNAVAILABLE,
     }
+    await _fail_governed_run(
+        session_factory,
+        run,
+        client,
+        backend,
+        claim,
+        retain_transcript=retain_transcript,
+        detail=state.detail or "Governed conversation failed",
+        code=state.code or "conversation_error",
+        kind=kind_by_code.get(state.code or "", RunStatusDetailKind.EXECUTION_ERROR),
+        extra=extra,
+    )
+    return True
+
+
+# The entrypoint's terminal output can be long; the failure detail carries
+# only a bounded tail of it, which is persisted into the run's error and
+# status detail.
+_ENTRYPOINT_TAIL_CHARS: Final[int] = 500
+
+
+def _entrypoint_tail(*streams: str) -> str:
+    """The first bounded, non-empty tail among ``streams``, for the record."""
+    for text in streams:
+        tail = text.strip()[-_ENTRYPOINT_TAIL_CHARS:]
+        if tail:
+            return f": {tail}"
+    return ""
+
+
+async def _fail_governed_run(
+    session_factory: async_sessionmaker[AsyncSession],
+    run: AutomationRun,
+    client: httpx.AsyncClient,
+    backend: GovernedConversationBackend,
+    claim: ExecutionClaim,
+    *,
+    retain_transcript: bool,
+    detail: str,
+    code: str | None,
+    kind: RunStatusDetailKind,
+    extra: dict[str, Any],
+) -> None:
+    """Mark a governed run FAILED, release its conversation, and report it."""
     await mark_run_terminal(
         session_factory,
         run,
         AutomationRunStatus.FAILED,
-        state.detail or "Governed conversation failed",
+        detail,
         status_detail=make_run_status_detail(
             phase=RunStatusPhase.VERIFICATION,
-            kind=kind_by_code.get(
-                state.code or "", RunStatusDetailKind.EXECUTION_ERROR
-            ),
-            detail=state.detail or "Governed conversation failed",
+            kind=kind,
+            detail=detail,
             transient=False,
             source="agent_server",
             operation="reconcile_governed_run",
-            code=state.code,
+            code=code,
             previous=run.status_detail,
         ),
     )
     run.status = AutomationRunStatus.FAILED
-    run.error_detail = state.detail
+    run.error_detail = detail
     await release_conversation(
         client, backend, claim, retain_transcript=retain_transcript
     )
@@ -792,13 +905,10 @@ async def _reconcile_governed_run(
         session_factory=session_factory,
         properties={
             "trigger_source": "watchdog",
-            "failure_kind": str(state.code or "conversation_error"),
+            "failure_kind": str(code or "conversation_error"),
         },
     )
-    logger.warning(
-        "Governed run failed (%s): %s", state.code, state.detail, extra=extra
-    )
-    return True
+    logger.warning("Governed run failed (%s): %s", code, detail, extra=extra)
 
 
 async def mark_stale_runs(
