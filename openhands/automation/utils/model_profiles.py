@@ -116,9 +116,19 @@ def _agent_profiles_headers(
 
     settings = get_config().service
     if settings.is_local_mode:
+        # The Agent Server honors the session key, not the local Bearer or
+        # cookie the caller may have reached this service with, so the
+        # caller's key forwards when present and the service's own key
+        # covers the callers that carry none.
         session_key = request.headers.get("X-Session-API-Key", "").strip()
         if session_key:
             return {"X-Session-API-Key": session_key}
+        if settings.agent_server_api_key:
+            return {"X-Session-API-Key": settings.agent_server_api_key}
+        raise HTTPException(
+            503,
+            "This deployment carries no session key to validate agent profiles with",
+        )
     return {**upstream_auth_headers(request), X_ORG_ID_HEADER: str(user.org_id)}
 
 
@@ -387,17 +397,21 @@ async def ensure_agent_profile_exists(
     is not always the backend the caller configured through: the automation
     API answers on any backend origin, and each backend carries its own
     profile store. An id the Agent Server does not list is refused here,
-    before it becomes a run-time 404 deep in the run's script. In cloud mode
-    the profiles belong to the caller's organization in the OpenHands app
-    server, which starts a conversation with default settings rather than
-    fail on an id it does not know, so an unknown id is refused here too. A
-    profile deleted after this check still fails or falls back at run time.
+    before it becomes a run-time failure as the runner resolves the
+    profile's secrets. In cloud mode the profiles belong to the caller's
+    organization in the OpenHands app server, and a run whose conversation
+    does not launch from the selected profile fails at conversation start,
+    so an unknown id is refused here too. A profile deleted after this
+    check still fails or falls back at run time.
 
-    A personal profile is the caller's alone, so an automation that runs as
-    another identity (``runs_as_user_id``) can only use an organization one.
+    In cloud mode, a personal profile is the caller's alone, so an
+    automation that runs as another identity (``runs_as_user_id``) can only
+    use an organization one.
 
-    A miss asks the app server, so a caller that has a database transaction
-    open holds its connection for that long.
+    In local mode every call asks the Agent Server, so a create or update
+    that carries a profile holds its database transaction open for one HTTP
+    round trip. In cloud mode only a cache miss asks the OpenHands app
+    server.
     """
     if agent_profile_id is None:
         return

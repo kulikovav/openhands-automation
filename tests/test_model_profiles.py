@@ -37,6 +37,21 @@ def _profile_detail(profile_id: str, name: str = "hello-world", **profile):
     return {"profile": payload}
 
 
+@pytest.fixture(autouse=True)
+def cloud_mode_by_default(monkeypatch):
+    """Pin cloud mode unless a test opts into local mode.
+
+    The config cache survives between test files, so a local-mode test in
+    another file otherwise leaks a cached local config into these
+    cloud-shaped tests.
+    """
+    from openhands.automation.config import clear_config_cache
+
+    monkeypatch.delenv("AUTOMATION_AGENT_SERVER_URL", raising=False)
+    clear_config_cache()
+    yield clear_config_cache
+
+
 @pytest.fixture
 def user() -> AuthenticatedUser:
     return AuthenticatedUser(
