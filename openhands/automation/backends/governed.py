@@ -1303,7 +1303,6 @@ async def _governed_conversation_start(
     automation: Automation,
     run: AutomationRun,
     kind: AutomationKind,
-    agent_profile_id: str | None,
     session_factory: async_sessionmaker[AsyncSession],
     backend: GovernedConversationBackend,
     client: httpx.AsyncClient,
@@ -1401,7 +1400,7 @@ async def _governed_conversation_start(
         setup_script_path=automation.setup_script_path,
         config=_governed_bundle_config(automation),
         tarball=with_current_preset_runner(stored_tarball),
-        env=_governed_bundle_env(automation, run, agent_profile_id),
+        env=_governed_bundle_env(automation, run),
     )
     logger.info(
         "Governed bundle prepared (%d bytes)",
@@ -1411,15 +1410,20 @@ async def _governed_conversation_start(
     return start
 
 
-def _governed_bundle_env(
-    automation: Automation, run: AutomationRun, agent_profile_id: str | None
-) -> dict[str, str]:
+def _governed_bundle_env(automation: Automation, run: AutomationRun) -> dict[str, str]:
     """The run context the governed start hands the bundle's entrypoint.
 
     The core of what the local executor exports beside the entrypoint: what
     ran (ids) and why (the event payload); its callback and observability
     keys stay local-only. Credentials are deliberately absent — the target
     injects its own, and secrets arrive by reference.
+
+    ``AUTOMATION_AGENT_PROFILE_ID`` is deliberately absent: the target's
+    profile id names a profile on the target server, while the entrypoint's
+    worker talks to the sandbox-internal agent server behind
+    ``AGENT_SERVER_URL``, whose profile store does not hold that id — a
+    worker scoping secrets by it gets a 404. The worker resolves the active
+    profile of the server it talks to itself, which stays correct there.
     """
     # Imported here: the dispatcher imports this module, and the payload
     # builder lives beside the executor that owns the contract.
@@ -1430,10 +1434,6 @@ def _governed_bundle_env(
         "AUTOMATION_ID": str(automation.id),
         "AUTOMATION_RUN_ID": str(run.id),
     }
-    if agent_profile_id:
-        # The target's profile, the one the governed conversation itself
-        # launches with: the entrypoint's worker picks the same one.
-        env["AUTOMATION_AGENT_PROFILE_ID"] = str(agent_profile_id)
     return env
 
 
@@ -1511,7 +1511,6 @@ async def _execute_governed_run(
         automation,
         run,
         kind,
-        target.agent_profile_id,
         session_factory,
         backend,
         client,
