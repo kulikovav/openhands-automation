@@ -16,12 +16,14 @@ Run beside the checkouts, from this repository:
 
 A missing checkout is an error: set ``--skip-missing`` to accept the gap. That
 flag skips a consumer only when every error it reported is a missing file, so a
-missing file plus a real drift still fails. Every check fails with an error
-string: a consumer that drops a shape a check reads is reported like any other
-drift, rather than raising a traceback out of the checker.
+missing file plus a real drift still fails. A consumer that drops a shape a
+check reads is reported as a plain FAIL line, like any other drift, rather than
+raising a traceback out of the checker.
 ``tests/test_automation_contract.py`` runs the same checks on copies of the real
-checkout files, or on minimal synthetic shapes when a checkout is absent, and
-proves each check refuses an added and a removed value.
+checkout files, or on minimal synthetic shapes when a checkout is absent. Three
+checks prove both an added and a removed value refused: the Canvas kind map, the
+SDK plugin-source model and the Ansible target-entry keys. The rest prove the
+single drift each targets.
 """
 
 from __future__ import annotations
