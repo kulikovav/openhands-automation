@@ -11,9 +11,11 @@ target's ``idempotent_conversation_create_v1`` dedupes a repeat start.
 ponytail: the completion signal is the conversation's terminal state observed
 by the control plane, polled every watchdog_interval_seconds (default 60), so
 completion latency is one poll interval plus fetch time. The polling is
-control-plane-side on purpose: the governed sandbox must not need egress to
-the automation service. Upgrade path: a run-bound callback credential lets the
-target post terminal state to /v1/runs/{id}/complete.
+control-plane-side on purpose: a sandbox needs no egress to report completion
+itself. A bundle that keeps per-subject state does read and write the
+automation KV store through the target's public origin; the sandbox policy
+grants exactly those routes. Upgrade path for completion: a run-bound callback
+credential lets the target post terminal state to /v1/runs/{id}/complete.
 """
 
 from __future__ import annotations
@@ -793,14 +795,8 @@ class GovernedConversationBackend(ExecutionBackend):
         """
         target = self._require_target()
         preset = automation.preset_metadata or {}
-        task = build_initial_task(automation, run)
         payload: dict[str, Any] = {
             "conversation_id": claim.conversation_id,
-            "initial_message": {
-                "role": "user",
-                "content": [{"type": "text", "text": task}],
-                "run": True,
-            },
             # The governed server mints the conversation's memory token from
             # these tags, so the skill can derive a stable key for this run.
             "tags": {
@@ -808,6 +804,19 @@ class GovernedConversationBackend(ExecutionBackend):
                 AUTOMATION_RUN_ID_TAG: str(run.id),
             },
         }
+        if start.bundle is None:
+            # An agent run starts from its task. A bundle run has no task —
+            # its prompt is empty and its entrypoint does the work — so a
+            # message would start a model turn on an empty instruction. The
+            # conversation is the entrypoint's runtime; its bash events are
+            # the run's record.
+            payload["initial_message"] = {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": build_initial_task(automation, run)}
+                ],
+                "run": True,
+            }
         # The configured secrets (by reference), and the repositories their
         # provider tokens can clone.
         if prepared.secrets:
@@ -1416,7 +1425,13 @@ async def _governed_conversation_start(
         setup_script_path=automation.setup_script_path,
         config=_governed_bundle_config(automation),
         tarball=with_current_preset_runner(stored_tarball),
-        env=_governed_bundle_env(automation, run),
+        env=_governed_bundle_env(
+            automation,
+            run,
+            api_base_url=(
+                f"{backend._require_target().origin.rstrip('/')}/api/automation"
+            ),
+        ),
     )
     logger.info(
         "Governed bundle prepared (%d bytes)",
@@ -1426,13 +1441,24 @@ async def _governed_conversation_start(
     return start
 
 
-def _governed_bundle_env(automation: Automation, run: AutomationRun) -> dict[str, str]:
+def _governed_bundle_env(
+    automation: Automation, run: AutomationRun, *, api_base_url: str
+) -> dict[str, str]:
     """The run context the governed start hands the bundle's entrypoint.
 
     The core of what the local executor exports beside the entrypoint: what
     ran (ids) and why (the event payload); its callback and observability
     keys stay local-only. Credentials are deliberately absent — the target
     injects its own, and secrets arrive by reference.
+
+    ``AUTOMATION_API_URL`` names the automation service at the target's own
+    public origin, whose ``/api/automation`` route this deployment serves from
+    the one automation service: the service's loopback URL reaches nothing
+    inside the sandbox. ``AUTOMATION_KV_TOKEN`` is the one credential handed
+    over here, because only the service can mint it: a bundle that keeps
+    per-subject state (the code-review worker's delivery records, say) reads
+    and writes the store with it. The sandbox's egress policy grants exactly
+    the KV routes on that origin and nothing else of the control plane.
 
     ``AUTOMATION_AGENT_PROFILE_ID`` is deliberately absent: the target's
     profile id names a profile on the target server, while the entrypoint's
@@ -1442,14 +1468,23 @@ def _governed_bundle_env(automation: Automation, run: AutomationRun) -> dict[str
     profile of the server it talks to itself, which stays correct there.
     """
     # Imported here: the dispatcher imports this module, and the payload
-    # builder lives beside the executor that owns the contract.
+    # builder and token minter live beside the executor that owns them.
     from openhands.automation.dispatcher import _build_event_payload
+    from openhands.automation.utils.kv import create_kv_token
 
     env: dict[str, str] = {
         "AUTOMATION_EVENT_PAYLOAD": json.dumps(_build_event_payload(automation, run)),
+        "AUTOMATION_API_URL": api_base_url,
         "AUTOMATION_ID": str(automation.id),
         "AUTOMATION_RUN_ID": str(run.id),
     }
+    kv_secret = get_config().kv.kv_secret
+    if kv_secret:
+        env["AUTOMATION_KV_TOKEN"] = create_kv_token(
+            secret=kv_secret,
+            automation_id=automation.id,
+            run_id=run.id,
+        )
     return env
 
 

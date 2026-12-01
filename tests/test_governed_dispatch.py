@@ -42,6 +42,7 @@ from openhands.automation.plugin_specs import (
     preflight_manifest,
 )
 from openhands.automation.targets import resolve_target
+from openhands.automation.utils.kv import verify_kv_token
 from openhands.automation.utils.tarball_validation import build_internal_url
 from openhands.automation.utils.time import utcnow
 from openhands.automation.watchdog import reconcile_governed_runs
@@ -53,6 +54,7 @@ TEST_USER_ID = uuid.UUID("12345678-1234-5678-1234-567812345678")
 TEST_ORG_ID = uuid.UUID("87654321-4321-8765-4321-876543218765")
 TARGET_ID = "governed-1"
 TARGET_URL = "https://governed.example:8443"
+TARGET_ORIGIN = "https://governed.example:8443"
 TARGET_SECRET = "sk-target-secret-do-not-leak"
 PROFILE_ID = "0a1b2c3d-0000-4000-8000-000000000042"
 TARGET_ENTRY = {
@@ -789,6 +791,63 @@ class TestGovernedBundles:
         # whose profile store does not hold the target server's ids.
         assert "AUTOMATION_AGENT_PROFILE_ID" not in bundle["env"]
         assert bundle["secret_env"] == {}
+
+    async def test_a_script_run_carries_the_automation_api_and_kv_token(
+        self, async_session_factory, targets_env, tarball_store, monkeypatch
+    ):
+        """A bundle's worker reaches the automation service the only way a
+        sandbox can: the target's public origin, with a run-scoped KV token."""
+        monkeypatch.setenv("AUTOMATION_KV_SECRET", "run-secret-for-testing-0123456789")
+        clear_config_cache()
+        tarball_store.read.return_value = BUNDLE_BYTES
+        tarball_path = await store_upload(async_session_factory, BUNDLE_BYTES)
+        run = await make_run(
+            async_session_factory,
+            preset_metadata={
+                "template": {"id": "github-pr-reviewer", "version": "1.0.0"}
+            },
+            tarball_path=tarball_path,
+            entrypoint="python3 worker.py",
+        )
+        server = FakeGovernedServer(async_session_factory, run.id)
+        server.capabilities = ["automation_bundle_v1", "automation_bundle_env_v1"]
+
+        async with server.client() as client:
+            await dispatch(run, async_session_factory, client)
+
+        [payload] = server.payloads
+        env = dict(payload["bundle"]["env"])
+        assert env["AUTOMATION_API_URL"] == f"{TARGET_ORIGIN}/api/automation"
+        claims = verify_kv_token(
+            "run-secret-for-testing-0123456789", env["AUTOMATION_KV_TOKEN"]
+        )
+        assert claims.automation_id == run.automation_id
+        assert claims.run_id == run.id
+
+    async def test_a_script_run_starts_no_agent_turn(
+        self, async_session_factory, targets_env, tarball_store
+    ):
+        """A bundle has no prompt: an initial message would start a model turn
+        on an empty task, so the conversation opens with the entrypoint only."""
+        tarball_store.read.return_value = BUNDLE_BYTES
+        tarball_path = await store_upload(async_session_factory, BUNDLE_BYTES)
+        run = await make_run(
+            async_session_factory,
+            preset_metadata={
+                "template": {"id": "github-pr-reviewer", "version": "1.0.0"}
+            },
+            tarball_path=tarball_path,
+            entrypoint="python3 worker.py",
+        )
+        server = FakeGovernedServer(async_session_factory, run.id)
+        server.capabilities = ["automation_bundle_v1", "automation_bundle_env_v1"]
+
+        async with server.client() as client:
+            await dispatch(run, async_session_factory, client)
+
+        [payload] = server.payloads
+        assert "bundle" in payload
+        assert "initial_message" not in payload
 
     async def test_a_target_without_the_bundle_capability_fails_closed(
         self, async_session_factory, targets_env, tarball_store
