@@ -419,6 +419,41 @@ class TestCreateValidation:
         assert body["target_name"] == TARGET_NAME
         assert TARGET_SECRET not in response.text
 
+    async def test_the_same_template_on_another_target_is_a_second_install(
+        self, async_client, targets_env
+    ):
+        """One template, two targets, is two automations.
+
+        The target decides the available kinds and where a conversation lives,
+        so returning the default backend's install would discard the caller's
+        choice. A repeat enable on the same target is still one automation.
+        """
+        template = {"id": "gitlab-mr-reviewer", "version": "1.2.0"}
+        local = await async_client.post(
+            f"{BASE}/preset/prompt",
+            json=_prompt_body("Local reviewer", template=template),
+        )
+        assert local.status_code == 201, local.text
+
+        governed = await async_client.post(
+            f"{BASE}/preset/prompt",
+            json=_prompt_body(
+                "Governed reviewer", template=template, target_id=TARGET_ID
+            ),
+        )
+        assert governed.status_code == 201, governed.text
+        assert governed.json()["id"] != local.json()["id"]
+        assert governed.json()["target_id"] == TARGET_ID
+
+        repeat = await async_client.post(
+            f"{BASE}/preset/prompt",
+            json=_prompt_body(
+                "Governed reviewer", template=template, target_id=TARGET_ID
+            ),
+        )
+        assert repeat.status_code == 200
+        assert repeat.json()["id"] == governed.json()["id"]
+
     async def test_a_plugin_ab_preset_on_a_target_is_refused_at_create(
         self, async_client, targets_env, monkeypatch
     ):
