@@ -20,6 +20,7 @@ from openhands.automation.db import get_session
 from openhands.automation.draft_schemas import (
     FINAL_DRAFT_MODELS,
     normalize_draft_body,
+    validate_draft_target,
 )
 from openhands.automation.event_schemas import parse_event
 from openhands.automation.event_schemas.catalog import (
@@ -233,6 +234,17 @@ async def validate_draft(
             logger.warning("Preflight could not check the agent profile: %s", e)
 
     errors: list[DraftValidationError] = []
+    try:
+        validate_draft_target(body.endpoint, draft)
+    except HTTPException as e:
+        errors.append(
+            DraftValidationError(
+                field="target_id",
+                code="invalid_target",
+                message=str(e.detail),
+            )
+        )
+
     sample_event_matched: bool | None = None
 
     try:

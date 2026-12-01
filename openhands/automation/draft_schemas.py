@@ -110,6 +110,14 @@ class _BaseDraftBody(BaseModel):
         default=None, description=VISIBILITY_DESCRIPTION
     )
     agent_profile_id: uuid.UUID | None = None
+    target_id: str | None = Field(
+        default=None,
+        max_length=64,
+        description=(
+            "Execution target (AUTOMATION_TARGETS id) this automation runs on. "
+            "Null selects the deployment default."
+        ),
+    )
     name: str | None = Field(default=None, min_length=1, max_length=500)
     factory_id: uuid.UUID | None = Field(
         default=None, description=FACTORY_ID_DESCRIPTION
@@ -286,3 +294,34 @@ def normalize_draft_body(
     return parse_draft_body_shape(endpoint, draft_body).model_dump(
         mode="json", exclude_none=True
     )
+
+
+def validate_draft_target(endpoint: DraftEndpoint, draft: DraftModel) -> None:
+    """Refuse a draft whose execution target is unknown or rejects its kind.
+
+    Mirrors the create endpoints' ``validate_target_selection`` call, with the
+    kind each endpoint's create path classifies, so a draft fails validation
+    for the same reason its creation would.
+    """
+    from openhands.automation.targets import (
+        classify_automation,
+        validate_target_selection,
+    )
+
+    if endpoint == "/v1/preset/prompt":
+        kind = "prompt"
+    elif endpoint == "/v1/preset/plugin":
+        kind = "plugin"
+    else:
+        preset_metadata = (
+            {"template": draft.template.model_dump(exclude_none=True)}
+            if getattr(draft, "template", None) is not None
+            else None
+        )
+        kind = classify_automation(
+            preset_metadata=preset_metadata,
+            plugin_spec=None,
+            tarball_path=draft.tarball_path,
+            entrypoint=draft.entrypoint,
+        )
+    validate_target_selection(draft.target_id, kind=kind)
