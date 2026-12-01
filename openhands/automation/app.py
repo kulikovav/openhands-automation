@@ -35,6 +35,9 @@ from openhands.automation.observability import init_observability
 from openhands.automation.outcome_router import router as outcome_router
 from openhands.automation.preset_router import router as preset_router
 from openhands.automation.router import router
+from openhands.automation.run_conversation_router import (
+    router as run_conversation_router,
+)
 from openhands.automation.scheduler import scheduler_loop
 from openhands.automation.service_router import router as service_router
 from openhands.automation.streams import stream_supervisor_loop
@@ -318,6 +321,7 @@ app.include_router(usage_router, prefix=_base_path)
 app.include_router(git_sync_router, prefix=_base_path)
 
 app.include_router(kv_router, prefix=_base_path)
+app.include_router(run_conversation_router, prefix=_base_path)
 app.include_router(outcome_router, prefix=_base_path)
 app.include_router(router, prefix=_base_path)
 
