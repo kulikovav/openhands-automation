@@ -60,6 +60,13 @@ class _Target:
             return httpx.Response(200, json={"secrets": []})
         if request.url.path == "/api/conversations" and request.method == "POST":
             return httpx.Response(201, json={"id": str(self.conversation_id)})
+        if (
+            request.url.path
+            == f"/api/conversations/{self.conversation_id}/agent_final_response"
+        ):
+            return httpx.Response(
+                200, json={"response": "## Review\nLooks good."}
+            )
         if request.url.path == f"/api/conversations/{self.conversation_id}":
             return httpx.Response(
                 200,
@@ -205,3 +212,34 @@ async def test_another_automations_conversation_is_not_found(
 
     # Assert
     assert response.status_code == 404
+
+
+async def test_a_run_reads_the_answers_its_conversation_finished_with(
+    client, target, run_with_token
+):
+    # Act
+    response = await client.get(
+        f"{CONVERSATIONS_URL}/{target.conversation_id}/final_response",
+        headers=run_with_token[2],
+    )
+
+    # Assert
+    assert response.status_code == 200
+    assert response.json() == {"response": "## Review\nLooks good."}
+
+
+async def test_a_user_credential_cannot_read_a_final_response(
+    client, target, run_with_token
+):
+    # Act
+    response = await client.get(
+        f"{CONVERSATIONS_URL}/{target.conversation_id}/final_response"
+    )
+
+    # Assert
+    assert response.status_code == 401
+    assert all(
+        request.method != "GET"
+        or not request.url.path.endswith("/agent_final_response")
+        for request in target.requests
+    )
