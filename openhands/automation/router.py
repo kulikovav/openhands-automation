@@ -351,7 +351,7 @@ async def create_automation(
     # query and leaves the new upload unreferenced rather than adopting it.
     if body.template is not None:
         existing = await find_existing_template_automation(
-            session, user, body.template.id
+            session, user, body.template.id, body.target_id
         )
         if existing is not None:
             reject_factory_conflict(existing, body.factory_id)

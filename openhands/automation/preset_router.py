@@ -744,7 +744,7 @@ async def create_automation_from_prompt(
     # the existing automation unchanged instead of creating a duplicate.
     if body.template is not None:
         existing = await find_existing_template_automation(
-            session, user, body.template.id
+            session, user, body.template.id, body.target_id
         )
         if existing is not None:
             reject_factory_conflict(existing, body.factory_id)
@@ -1328,7 +1328,7 @@ async def create_automation_from_plugin(
     # the existing automation unchanged instead of creating a duplicate.
     if body.template is not None:
         existing = await find_existing_template_automation(
-            session, user, body.template.id
+            session, user, body.template.id, body.target_id
         )
         if existing is not None:
             reject_factory_conflict(existing, body.factory_id)
