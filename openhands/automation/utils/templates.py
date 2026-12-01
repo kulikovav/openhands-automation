@@ -34,6 +34,7 @@ async def find_existing_template_automation(
     org_id: uuid.UUID,
     created_by_user_id: uuid.UUID,
     template_id: str,
+    target_id: str | None = None,
 ) -> Automation | None:
     """Find the caller's live automation created from the given template.
 
@@ -41,6 +42,12 @@ async def find_existing_template_automation(
     an automation runs as its owner, so handing another member's install back
     would drop the caller's trigger and config and send its runs' output to
     someone else's account.
+
+    Also scoped to the execution target. The same template enabled once on the
+    default backend and once on a governed target is two installs: the target
+    decides which kinds can run and where the conversation lives, so returning
+    the other install would silently discard the caller's target selection. A
+    repeated enable on the same target stays one automation.
 
     DRAFT rows are hidden artifacts materialized by a draft test dispatch, not
     installs of the template, so they are skipped; an INACTIVE install still
@@ -62,6 +69,11 @@ async def find_existing_template_automation(
         template_filter = Automation.preset_metadata.op("->")("template").op("->>")(
             "id"
         ) == literal(template_id)
+    target_filter = (
+        Automation.target_id.is_(None)
+        if target_id is None
+        else Automation.target_id == target_id
+    )
 
     result = await session.execute(
         select(Automation)
@@ -70,6 +82,7 @@ async def find_existing_template_automation(
             Automation.created_by_user_id == created_by_user_id,
             Automation.deleted_at.is_(None),
             Automation.state != AutomationState.DRAFT,
+            target_filter,
             template_filter,
         )
         .order_by(Automation.created_at.asc())
