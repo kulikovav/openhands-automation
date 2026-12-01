@@ -731,30 +731,15 @@ async def _reconcile_governed_run(
         )
         return True
 
-    state = await backend.fetch_conversation_state(client, claim.conversation_id)
-    if state.kind == "running":
-        return False
-
-    if state.kind == "completed":
-        # The conversation finished; the entrypoint it dispatched may not
-        # have. The timeout and unreachable-target branches above end the
-        # run before this gate by design: a run out of time or without its
-        # target fails regardless of its entrypoint. Everything else is
-        # judged here, the last check before COMPLETED.
-        if claim.entrypoint_command_id is not None:
-            outcome = await backend.fetch_entrypoint_outcome(
-                client, claim.conversation_id, claim.entrypoint_command_id
-            )
-            if outcome is None:
-                # Still running, or the outcome is not readable yet: the
-                # conversation is finished but the run is not.
-                logger.info(
-                    "Governed conversation finished; entrypoint %s still "
-                    "has no terminal outcome",
-                    claim.entrypoint_command_id,
-                    extra=extra,
-                )
-                return False
+    # A bundle run's work is its entrypoint, not an agent turn: its
+    # conversation is the entrypoint's runtime and never starts one, so its
+    # execution status stays non-terminal. The entrypoint's own terminal
+    # outcome is the run's terminal state.
+    if claim.entrypoint_command_id is not None:
+        outcome = await backend.fetch_entrypoint_outcome(
+            client, claim.conversation_id, claim.entrypoint_command_id
+        )
+        if outcome is not None:
             if outcome.exit_code != 0:
                 await _fail_governed_run(
                     session_factory,
@@ -773,7 +758,38 @@ async def _reconcile_governed_run(
                     extra=extra,
                 )
                 return True
-        elif claim.entrypoint_expected:
+            await _complete_governed_run(
+                session_factory,
+                run,
+                client,
+                backend,
+                claim,
+                retain_transcript=retain_transcript,
+                extra=extra,
+            )
+            return True
+
+    state = await backend.fetch_conversation_state(client, claim.conversation_id)
+    if state.kind == "running":
+        return False
+
+    if state.kind == "completed":
+        # The conversation finished without a readable entrypoint outcome (or
+        # carries none, because it is an agent run). The timeout and
+        # unreachable-target branches above end the run before this gate by
+        # design: a run out of time or without its target fails regardless of
+        # its entrypoint.
+        if claim.entrypoint_command_id is not None:
+            # The entrypoint is not finished, or its outcome is not readable
+            # yet: the conversation is finished but the run is not.
+            logger.info(
+                "Governed conversation finished; entrypoint %s still has no "
+                "terminal outcome",
+                claim.entrypoint_command_id,
+                extra=extra,
+            )
+            return False
+        if claim.entrypoint_expected:
             # The start carried a bundle and the target advertises the env
             # contract, so its ack should have reported a command id. The id
             # never reached the claim — a crash between the start and the
@@ -797,35 +813,15 @@ async def _reconcile_governed_run(
                 extra=extra,
             )
             return True
-        # Release first so the COMPLETED run records what the release kept.
-        outcome = await release_conversation(
-            client, backend, claim, retain_transcript=retain_transcript
-        )
-        await mark_run_terminal(
+        await _complete_governed_run(
             session_factory,
             run,
-            AutomationRunStatus.COMPLETED,
-            status_detail=transcript_status_detail(outcome),
+            client,
+            backend,
+            claim,
+            retain_transcript=retain_transcript,
+            extra=extra,
         )
-        if outcome is TranscriptOutcome.RELEASE_FAILED:
-            # Nothing else stops a governed sandbox: the janitor retries the
-            # release on its next scan, because a failed one leaves it running.
-            async with session_factory() as session:
-                await session.execute(
-                    update(AutomationRun)
-                    .where(AutomationRun.id == run.id)
-                    .values(sandbox_cleanup_due_at=now)
-                )
-                await session.commit()
-        run.status = AutomationRunStatus.COMPLETED
-        await capture_automation_event(
-            "automation_run_completed",
-            automation=_loaded_automation(run),
-            run=run,
-            session_factory=session_factory,
-            properties={"trigger_source": "watchdog"},
-        )
-        logger.info("Governed run completed (conversation finished)", extra=extra)
         return True
 
     kind_by_code = {
@@ -861,6 +857,54 @@ def _entrypoint_tail(*streams: str) -> str:
         if tail:
             return f": {tail}"
     return ""
+
+
+async def _complete_governed_run(
+    session_factory: async_sessionmaker[AsyncSession],
+    run: AutomationRun,
+    client: httpx.AsyncClient,
+    backend: GovernedConversationBackend,
+    claim: ExecutionClaim,
+    *,
+    retain_transcript: bool,
+    extra: dict[str, Any],
+) -> None:
+    """Mark a governed run COMPLETED and release its conversation."""
+    # Release first so the COMPLETED run records what the release kept.
+    outcome = await release_conversation(
+        client, backend, claim, retain_transcript=retain_transcript
+    )
+    await mark_run_terminal(
+        session_factory,
+        run,
+        AutomationRunStatus.COMPLETED,
+        status_detail=transcript_status_detail(outcome),
+    )
+    if outcome is TranscriptOutcome.RELEASE_FAILED:
+        # Nothing else stops a governed sandbox: the janitor retries the
+        # release on its next scan, because a failed one leaves it running.
+        async with session_factory() as session:
+            await session.execute(
+                update(AutomationRun)
+                .where(AutomationRun.id == run.id)
+                .values(sandbox_cleanup_due_at=utcnow())
+            )
+            await session.commit()
+    run.status = AutomationRunStatus.COMPLETED
+    await capture_automation_event(
+        "automation_run_completed",
+        automation=_loaded_automation(run),
+        run=run,
+        session_factory=session_factory,
+        properties={"trigger_source": "watchdog"},
+    )
+    logger.info(
+        "Governed run completed (%s)",
+        "entrypoint exited 0"
+        if claim.entrypoint_command_id is not None
+        else "conversation finished",
+        extra=extra,
+    )
 
 
 async def _fail_governed_run(
