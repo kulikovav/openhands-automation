@@ -80,6 +80,15 @@ BUNDLE_DRAFT = {
     "trigger": {"type": "cron", "schedule": "*/15 * * * *", "timezone": "UTC"},
 }
 
+GOVERNED_TARGET_ENTRY = {
+    "id": "governed-1",
+    "name": "Governed Sandbox",
+    "url": "https://governed.example:8443",
+    "api_key": "sk-target-secret-do-not-leak",
+    "agent_profile_id": "0a1b2c3d-0000-4000-8000-000000000042",
+    "kinds": ["prompt", "script"],
+}
+
 GITHUB_USER = {"id": 3, "login": "someone"}
 
 
@@ -435,6 +444,150 @@ class TestValidateDraft:
             "errors": [],
             "sampleEventMatched": None,
         }
+
+    async def test_draft_target_must_be_configured_and_allow_the_kind(
+        self, async_client, ready_deployment, monkeypatch
+    ):
+        """A draft naming a target checks it like a create would: unknown ids
+        and targets that do not run the draft's kind are field errors, and a
+        configured target that does validates."""
+        entry = {
+            "id": "governed-1",
+            "name": "Governed Sandbox",
+            "url": "https://governed.example:8443",
+            "api_key": "sk-target-secret-do-not-leak",
+            "agent_profile_id": str(uuid.uuid4()),
+            "kinds": ["prompt", "script"],
+        }
+        monkeypatch.setenv("AUTOMATION_TARGETS", json.dumps([entry]))
+        clear_config_cache()
+
+        unknown = await async_client.post(
+            VALIDATE_URL,
+            json=preflight({**CRON_DRAFT, "target_id": "no-such-target"}),
+        )
+        assert unknown.json()["errors"][0]["field"] == "target_id"
+        assert "No execution target" in unknown.json()["errors"][0]["message"]
+
+        configured = await async_client.post(
+            VALIDATE_URL,
+            json=preflight({**CRON_DRAFT, "target_id": "governed-1"}),
+        )
+        assert configured.json()["valid"] is True
+
+    async def test_draft_target_kind_refusal_is_a_field_error(
+        self, async_client, ready_deployment, monkeypatch
+    ):
+        """A prompt draft on a prompt-only target passes; the same target
+        without the prompt kind refuses."""
+        entry = {
+            "id": "governed-1",
+            "name": "Governed Sandbox",
+            "url": "https://governed.example:8443",
+            "api_key": "sk-target-secret-do-not-leak",
+            "agent_profile_id": str(uuid.uuid4()),
+            "kinds": ["script"],
+        }
+        monkeypatch.setenv("AUTOMATION_TARGETS", json.dumps([entry]))
+        clear_config_cache()
+
+        response = await async_client.post(
+            VALIDATE_URL,
+            json=preflight({**CRON_DRAFT, "target_id": "governed-1"}),
+        )
+
+        errors = response.json()["errors"]
+        assert errors[0]["field"] == "target_id"
+        assert "kind" in errors[0]["message"]
+
+    async def test_draft_profile_is_checked_on_the_target_server(
+        self, async_client, ready_deployment, monkeypatch
+    ):
+        """A draft's selected profile is checked on the named target's own
+        server, with the target's key — not on the agent server that runs
+        automations, whose profile store the target does not share."""
+        profile_id = str(uuid.uuid4())
+        monkeypatch.setenv("AUTOMATION_AGENT_SERVER_URL", "http://agent-server.test")
+        monkeypatch.setenv(
+            "AUTOMATION_TARGETS", json.dumps([dict(GOVERNED_TARGET_ENTRY)])
+        )
+        clear_config_cache()
+
+        asked: list[httpx.Request] = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            asked.append(request)
+            if request.url.host != "governed.example":
+                # The default agent server must not be asked.
+                return httpx.Response(500)
+            return httpx.Response(
+                200,
+                json={"profiles": [{"id": profile_id, "name": "Review-Low"}]},
+            )
+
+        await app.state.http_client.aclose()
+        app.state.http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(respond)
+        )
+
+        response = await async_client.post(
+            VALIDATE_URL,
+            json=preflight(
+                {
+                    **CRON_DRAFT,
+                    "target_id": "governed-1",
+                    "agent_profile_id": profile_id,
+                }
+            ),
+        )
+
+        assert response.json() == {
+            "valid": True,
+            "errors": [],
+            "sampleEventMatched": None,
+        }
+        assert [request.url.host for request in asked] == ["governed.example"]
+        assert all(
+            request.headers.get("X-Session-API-Key") == GOVERNED_TARGET_ENTRY["api_key"]
+            for request in asked
+        )
+
+    async def test_profile_missing_on_the_target_server_is_a_field_error(
+        self, async_client, ready_deployment, monkeypatch
+    ):
+        """A profile the target's server does not list is refused naming the
+        target, so the caller sees which backend answered."""
+        profile_id = str(uuid.uuid4())
+        monkeypatch.setenv("AUTOMATION_AGENT_SERVER_URL", "http://agent-server.test")
+        monkeypatch.setenv(
+            "AUTOMATION_TARGETS", json.dumps([dict(GOVERNED_TARGET_ENTRY)])
+        )
+        clear_config_cache()
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            if request.url.host != "governed.example":
+                return httpx.Response(500)
+            return httpx.Response(200, json={"profiles": []})
+
+        await app.state.http_client.aclose()
+        app.state.http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(respond)
+        )
+
+        response = await async_client.post(
+            VALIDATE_URL,
+            json=preflight(
+                {
+                    **CRON_DRAFT,
+                    "target_id": "governed-1",
+                    "agent_profile_id": profile_id,
+                }
+            ),
+        )
+
+        body = response.json()
+        assert addressed_errors(body) == [("agent_profile_id", "invalid_agent_profile")]
+        assert "execution target `governed-1`" in body["errors"][0]["message"]
 
     async def test_description_is_valid_in_preflight(self, async_client):
         response = await async_client.post(

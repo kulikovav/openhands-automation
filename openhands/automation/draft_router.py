@@ -39,6 +39,7 @@ from openhands.automation.draft_schemas import (
     FINAL_DRAFT_MODELS,
     DraftModel,
     normalize_draft_body,
+    validate_draft_target,
 )
 from openhands.automation.git_sync import mark_git_sync_dirty
 from openhands.automation.models import (
@@ -301,6 +302,16 @@ async def _validate_draft_body(
         return None, None, _schema_errors(e)
 
     errors: list[DraftValidationError] = []
+    try:
+        validate_draft_target(endpoint, draft)
+    except HTTPException as e:
+        errors.append(
+            DraftValidationError(
+                field="target_id",
+                code="invalid_target",
+                message=str(e.detail),
+            )
+        )
     run_as: ResolvedRunAs | None = None
     try:
         run_as = await resolve_run_as(
@@ -506,6 +517,7 @@ async def _materialize_raw_draft(
         **_profile_and_model(body, user),
         "trigger": body.trigger.model_dump(),
         "observability_associations": body.observability_associations,
+        "target_id": body.target_id,
         "tarball_path": body.tarball_path,
         "setup_script_path": body.setup_script_path,
         "entrypoint": body.entrypoint,
@@ -548,6 +560,7 @@ async def _materialize_prompt_draft(
         **_profile_and_model(body, user),
         "trigger": body.trigger.model_dump(),
         "observability_associations": body.observability_associations,
+        "target_id": body.target_id,
         "tarball_path": tarball_path,
         "setup_script_path": "setup.sh",
         "entrypoint": _get_preset_entrypoint(),
@@ -602,6 +615,7 @@ async def _materialize_plugin_draft(
         **profile_and_model,
         "trigger": body.trigger.model_dump(),
         "observability_associations": body.observability_associations,
+        "target_id": body.target_id,
         "tarball_path": tarball_path,
         "setup_script_path": "setup.sh",
         "entrypoint": _get_preset_entrypoint(),
