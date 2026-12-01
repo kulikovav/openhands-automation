@@ -1505,6 +1505,32 @@ class TestReconcileByState:
         assert stored.status_detail is not None
         assert stored.status_detail["code"] == "transcript_retained"
 
+    async def test_a_zero_entrypoint_exit_completes_an_idle_conversation(
+        self, async_session_factory, targets_env
+    ):
+        """A bundle run has no agent turn; its entrypoint is the work."""
+        run, claim = await self._claimed_run(async_session_factory)
+        command_id = str(uuid.uuid4())
+        await record_entrypoint_command_id(async_session_factory, run, command_id)
+        server = FakeGovernedServer(async_session_factory, run.id)
+        server.conversations.add(claim.conversation_id)
+        # The conversation hosts the entrypoint and never starts an agent
+        # turn, so its execution status stays idle for the whole run.
+        server.records[claim.conversation_id] = (
+            200,
+            {"id": claim.conversation_id, "execution_status": "idle"},
+        )
+        server.bash_outputs[command_id] = [
+            {"command_id": command_id, "exit_code": 0, "stdout": "done\n"}
+        ]
+
+        async with server.client() as client:
+            marked = await reconcile_governed_runs(async_session_factory, client=client)
+
+        assert marked == 1
+        stored = await reload_run(async_session_factory, run.id)
+        assert stored.status == AutomationRunStatus.COMPLETED
+
     async def test_a_running_entrypoint_defers_the_terminal_mark(
         self, async_session_factory, targets_env
     ):
