@@ -137,6 +137,7 @@ class FakeGovernedServer:
         self.create_error_body: object = _UNSET
         self.fail_create_with_read_timeout = False
         self.secrets: list[dict] = []
+        self.titles: list[dict] = []
         self.secret_status = 200
         self.secret_queries: list[dict] = []
         self.secret_body: object = _UNSET
@@ -174,6 +175,10 @@ class FakeGovernedServer:
 
         if method == "GET" and path == "/server_info":
             return httpx.Response(200, json={"capabilities": self.capabilities})
+
+        if method == "PATCH" and path.startswith("/api/conversations/"):
+            self.titles.append(json.loads(request.content))
+            return httpx.Response(200, json={})
 
         if method == "POST" and path == "/api/conversations":
             payload = json.loads(request.content)
@@ -453,6 +458,8 @@ class TestSharedMemory:
         assert "This run belongs to automation" in text
         assert str(run.automation_id) in text
         assert text.endswith("Do the thing")
+        # An agent run is named by its prompt; no rename is sent.
+        assert server.titles == []
 
 
 class TestStartFailureDetail:
@@ -758,6 +765,10 @@ class TestGovernedBundles:
         assert event["trigger"] == "cron"
         assert bundle["secret_env"] == {}
         assert "plugins" not in payload
+        # A bundle run sends no prompt: the conversation is the entrypoint's
+        # runtime, so its title carries the run it belongs to instead.
+        assert "initial_message" not in payload
+        assert server.titles == [{"title": f"Governed — run {str(run.id)[:8]}"}]
         stored = await reload_run(async_session_factory, run.id)
         assert stored.conversation_id == governed_conversation_id_for(run.id)
 

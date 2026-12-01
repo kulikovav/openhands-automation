@@ -1494,6 +1494,38 @@ def _entrypoint_command_id(body: Mapping[str, Any]) -> str | None:
     return str(value) if value else None
 
 
+async def _name_bundle_run_conversation(
+    client: httpx.AsyncClient,
+    backend: GovernedConversationBackend,
+    target: AutomationTarget,
+    automation: Automation,
+    run: AutomationRun,
+    claim: ExecutionClaim,
+    log_ctx: RunLogContext,
+) -> None:
+    """Title a bundle run's conversation with the run it belongs to.
+
+    A bundle run sends no prompt, so the server's autotitle has nothing to
+    summarize and the conversation reads as an untitled, empty chat. The title
+    names the run; a failed rename is not a failed start.
+    """
+    title = f"{automation.name} — run {str(run.id)[:8]}"
+    try:
+        response = await client.patch(
+            f"{target.url}/api/conversations/{claim.conversation_id}",
+            headers=backend._headers(),
+            json={"title": title},
+        )
+        response.raise_for_status()
+    except httpx.HTTPError as exc:
+        logger.warning(
+            "Could not title governed conversation %s: %s",
+            claim.conversation_id,
+            exc,
+            extra=log_ctx(),
+        )
+
+
 async def _execute_governed_run(
     run: AutomationRun,
     automation: Automation,
@@ -1617,6 +1649,10 @@ async def _execute_governed_run(
                 seconds=effective_timeout + get_config().sandbox.run_timeout_margin
             ),
         )
+        if start.bundle is not None:
+            await _name_bundle_run_conversation(
+                client, backend, target, automation, run, claim, log_ctx
+            )
         logger.info(
             "Governed conversation %s started on target %s",
             claim.conversation_id,
