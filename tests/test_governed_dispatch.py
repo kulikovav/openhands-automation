@@ -836,6 +836,7 @@ class TestGovernedBundles:
         [payload] = server.payloads
         env = dict(payload["bundle"]["env"])
         assert env["AUTOMATION_API_URL"] == f"{TARGET_ORIGIN}/api/automation"
+        assert env["AUTOMATION_RUN_MODE"] == "governed"
         claims = verify_kv_token(
             "run-secret-for-testing-0123456789", env["AUTOMATION_KV_TOKEN"]
         )

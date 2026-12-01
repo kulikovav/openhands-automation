@@ -296,6 +296,31 @@ async def conversation_state(
     return _state(await _conversation(scope, client, conversation_id))
 
 
+@router.get("/{conversation_id}/final_response")
+async def conversation_final_response(
+    conversation_id: uuid.UUID,
+    scope: RunScope = Depends(get_run_scope, scope="function"),
+    client: httpx.AsyncClient = Depends(get_http_client),
+) -> dict[str, Any]:
+    """The agent's last answer, which a worker in the sandbox publishes.
+
+    A review worker writes the agent's findings back to its own service, so the
+    answer must come out of the conversation sandbox. The target returns an
+    empty string before the agent has produced one.
+    """
+    await _conversation(scope, client, conversation_id)
+    url = f"{scope.target.url}/api/conversations/{conversation_id}/agent_final_response"
+    try:
+        response = await client.get(url, headers=_headers(scope))
+    except httpx.HTTPError as exc:
+        raise _upstream("The target did not answer the final response read") from exc
+    if response.status_code >= 500:
+        raise _upstream("The target failed the final response read")
+    if response.status_code >= 400:
+        raise _upstream("The target refused the final response read")
+    return {"response": (response.json() or {}).get("response", "")}
+
+
 @router.post("/{conversation_id}/run")
 async def run_conversation(
     conversation_id: uuid.UUID,

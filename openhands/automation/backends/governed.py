@@ -1488,6 +1488,11 @@ def _governed_bundle_env(
         "AUTOMATION_API_URL": api_base_url,
         "AUTOMATION_ID": str(automation.id),
         "AUTOMATION_RUN_ID": str(run.id),
+        # The conversation host for this run. A worker that starts an agent
+        # conversation reads this rather than guessing from the other
+        # variables: AGENT_SERVER_URL is set here too, and names the sandbox's
+        # own server, whose conversations die with the run.
+        "AUTOMATION_RUN_MODE": "governed",
     }
     kv_secret = get_config().kv.kv_secret
     if kv_secret:
