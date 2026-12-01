@@ -624,21 +624,21 @@ class GovernedConversationBackend(ExecutionBackend):
         # No bash chain exists on a governed run.
         return {}
 
-    async def configured_secrets(self, client: httpx.AsyncClient) -> dict[str, Any]:
+    async def configured_secrets(
+        self, client: httpx.AsyncClient, agent_profile_id: str | None = None
+    ) -> dict[str, Any]:
         """The target's configured secrets, as a direct conversation sends them.
 
-        ``GET /api/settings/secrets`` names them only, scoped to the target's
-        agent profile, and each becomes a ``LookupSecret`` the server resolves
-        in-process from its own store. Raw values therefore never transit this
-        service. An unreadable or malformed list is empty, as a preset run
-        without them.
+        ``GET /api/settings/secrets`` names them only, scoped to the profile
+        the run's conversation launches from — the automation's selection when
+        it made one, else the target's configured agent profile — and each
+        becomes a ``LookupSecret`` the server resolves in-process from its own
+        store. Raw values therefore never transit this service. An unreadable
+        or malformed list is empty, as a preset run without them.
         """
         target = self._require_target()
-        params = (
-            {"agent_profile_id": target.agent_profile_id}
-            if target.agent_profile_id
-            else None
-        )
+        profile_id = agent_profile_id or target.agent_profile_id
+        params = {"agent_profile_id": profile_id} if profile_id else None
         try:
             response = await client.get(
                 f"{target.url}{SECRETS_PATH}",
@@ -706,7 +706,15 @@ class GovernedConversationBackend(ExecutionBackend):
         runs before the execution claim: a config mismatch fails the run
         without leaving a claim for a conversation that never existed.
         """
-        secrets = await self.configured_secrets(client)
+        # The profile the run's conversation launches from: the automation's
+        # selection when it made one (validated against this target at
+        # create time), else the target's configured default.
+        selected_profile = (
+            str(automation.agent_profile_id) if automation.agent_profile_id else None
+        )
+        secrets = await self.configured_secrets(
+            client, agent_profile_id=selected_profile
+        )
         repositories = _preclone_repositories(
             (automation.preset_metadata or {}).get("repos"), secrets.keys()
         )
@@ -810,8 +818,16 @@ class GovernedConversationBackend(ExecutionBackend):
             payload["plugins"] = start.plugins
         if start.bundle is not None:
             payload["bundle"] = start.bundle.to_payload()
-        if target.agent_profile_id:
-            payload["agent_profile_id"] = target.agent_profile_id
+        # The conversation launches from the automation's selected profile
+        # when it made one (the same one create-time validation checked
+        # against this target), else from the target's configured default.
+        effective_profile = (
+            str(automation.agent_profile_id)
+            if automation.agent_profile_id
+            else target.agent_profile_id
+        )
+        if effective_profile:
+            payload["agent_profile_id"] = effective_profile
         # A prompt preset carries no iteration budget; only a preset that does
         # sends it.
         if preset.get("max_iterations") is not None:
