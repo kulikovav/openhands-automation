@@ -390,25 +390,28 @@ async def ensure_agent_profile_exists(
     user: AuthenticatedUser,
     *,
     runs_as_user_id: uuid.UUID | None = None,
+    target_id: str | None = None,
 ) -> None:
     """Check a profile the caller selected where the runs will resolve it.
 
-    In local mode a run resolves the id on this service's Agent Server, which
-    is not always the backend the caller configured through: the automation
-    API answers on any backend origin, and each backend carries its own
-    profile store. An id the Agent Server does not list is refused here,
-    before it becomes a run-time failure as the runner resolves the
-    profile's secrets. In cloud mode the profiles belong to the caller's
-    organization in the OpenHands app server, and a run whose conversation
-    does not launch from the selected profile fails at conversation start,
-    so an unknown id is refused here too. A profile deleted after this
-    check still fails or falls back at run time.
+    In local mode a run resolves the id on the Agent Server, which is not
+    always the backend the caller configured through: the automation API
+    answers on any backend origin, and each backend carries its own profile
+    store. An id the Agent Server does not list is refused here, before it
+    becomes a run-time failure as the runner resolves the profile's secrets.
+    When the automation names an execution target, the check asks that
+    target's agent server instead, because that is the server the run's
+    conversation actually launches on. In cloud mode the profiles belong to
+    the caller's organization in the OpenHands app server, and a run whose
+    conversation does not launch from the selected profile fails at
+    conversation start, so an unknown id is refused here too. A profile
+    deleted after this check still fails or falls back at run time.
 
     In cloud mode, a personal profile is the caller's alone, so an
     automation that runs as another identity (``runs_as_user_id``) can only
     use an organization one.
 
-    In local mode every call asks the Agent Server, so a create or update
+    In local mode every call asks an Agent Server, so a create or update
     that carries a profile holds its database transaction open for one HTTP
     round trip. In cloud mode only a cache miss asks the OpenHands app
     server.
@@ -419,6 +422,25 @@ async def ensure_agent_profile_exists(
 
     settings = get_config().service
     if settings.is_local_mode:
+        from openhands.automation.targets import resolve_target
+
+        target = resolve_target(target_id) if target_id else None
+        if target is not None:
+            profiles = await _list_agent_profiles_from_api(
+                get_http_client(request),
+                base_url=target.url,
+                headers={"X-Session-API-Key": target.api_key},
+            )
+            if not any(
+                profile.id is not None and str(profile.id) == str(agent_profile_id)
+                for profile in profiles
+            ):
+                raise HTTPException(
+                    422,
+                    f"Agent profile `{agent_profile_id}` not found on the "
+                    f"execution target `{target.id}` ({target.name})",
+                )
+            return
         profiles = await _list_agent_profiles(request, user)
         if not any(
             profile.id is not None and str(profile.id) == str(agent_profile_id)

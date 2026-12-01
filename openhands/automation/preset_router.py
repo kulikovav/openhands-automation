@@ -723,7 +723,11 @@ async def create_automation_from_prompt(
     await require_compatible_trigger(user.org_id, body.trigger.model_dump(), session)
 
     await ensure_agent_profile_exists(
-        body.agent_profile_id, request, user, runs_as_user_id=body.run_as_user_id
+        body.agent_profile_id,
+        request,
+        user,
+        runs_as_user_id=body.run_as_user_id,
+        target_id=body.target_id,
     )
     run_as = await resolve_run_as(body.run_as_user_id, user, get_http_client(request))
     model = (
@@ -1293,7 +1297,11 @@ async def create_automation_from_plugin(
     await require_compatible_trigger(user.org_id, body.trigger.model_dump(), session)
 
     await ensure_agent_profile_exists(
-        body.agent_profile_id, request, user, runs_as_user_id=body.run_as_user_id
+        body.agent_profile_id,
+        request,
+        user,
+        runs_as_user_id=body.run_as_user_id,
+        target_id=body.target_id,
     )
     run_as = await resolve_run_as(body.run_as_user_id, user, get_http_client(request))
     if run_as.kind == AutomationRunAsKind.SERVICE:

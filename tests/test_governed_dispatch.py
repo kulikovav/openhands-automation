@@ -265,6 +265,7 @@ async def make_run(
     tarball_path: str = "https://example.com/automation.tar.gz",
     entrypoint: str = "python main.py",
     setup_script_path: str | None = None,
+    agent_profile_id: uuid.UUID | None = None,
 ):
     async with session_factory() as session:
         if preset_metadata is _UNSET:
@@ -288,6 +289,7 @@ async def make_run(
             entrypoint=entrypoint,
             target_id=target_id,
             retain_transcript=retain_transcript,
+            agent_profile_id=agent_profile_id,
         )
         run = AutomationRun(
             id=uuid.uuid4(),
@@ -522,6 +524,27 @@ class TestConfiguredSecretsAndRepositories:
         # The list is scoped to the target's agent profile, as the preset
         # runner's get_secrets(agent_profile_id=...) is.
         assert server.secret_queries == [{"agent_profile_id": PROFILE_ID}]
+
+    async def test_the_automation_profile_selects_the_conversation_profile(
+        self, async_session_factory, targets_env
+    ):
+        """The automation's chosen profile, validated against the target's
+        server at create time, is the profile its conversation launches from
+        and the profile its secrets scope to. Without one, the target's
+        configured default applies, as the test above shows."""
+        selected = "0a1b2c3d-0000-4000-8000-000000000077"
+        run = await make_run(
+            async_session_factory, agent_profile_id=uuid.UUID(selected)
+        )
+        server = FakeGovernedServer(async_session_factory, run.id)
+        server.secrets = [{"name": "GITHUB_TOKEN", "description": None}]
+
+        async with server.client() as client:
+            await dispatch(run, async_session_factory, client)
+
+        [payload] = server.payloads
+        assert payload["agent_profile_id"] == selected
+        assert server.secret_queries == [{"agent_profile_id": selected}]
 
     async def test_the_start_preclones_a_repository_with_its_integration_secret(
         self, async_session_factory, targets_env

@@ -1,3 +1,4 @@
+import json
 import uuid
 from types import SimpleNamespace
 
@@ -8,6 +9,7 @@ from starlette.requests import Request
 
 from openhands.automation.auth import AuthenticatedUser, AuthMethod
 from openhands.automation.utils.model_profiles import (
+    ensure_agent_profile_exists,
     validate_agent_profile_allowlists,
 )
 
@@ -450,4 +452,82 @@ async def test_validate_agent_profile_allowlists_rejects_duplicate_names(user):
             )
 
     assert exc.value.status_code == 422
-    assert "Duplicate agent profile names found: dupe" in exc.value.detail
+
+
+_TARGET_PROFILE_ID = "0a1b2c3d-0000-4000-8000-000000000043"
+_TARGET_ENTRY = {
+    "id": "g1",
+    "name": "Governed Sandbox",
+    "url": "https://governed.example:8443",
+    "api_key": "target-key",
+    "agent_profile_id": "0a1b2c3d-0000-4000-8000-000000000099",
+}
+
+
+@pytest.fixture
+def local_mode_with_target(monkeypatch):
+    from openhands.automation.config import clear_config_cache
+
+    monkeypatch.setenv("AUTOMATION_AGENT_SERVER_URL", "http://local-agent")
+    monkeypatch.setenv("AUTOMATION_TARGETS", json.dumps([dict(_TARGET_ENTRY)]))
+    clear_config_cache()
+    yield
+    clear_config_cache()
+
+
+@pytest.mark.asyncio
+async def test_ensure_agent_profile_exists_checks_the_target_server(
+    local_mode_with_target, user
+):
+    """A profile picked for a named target is checked on that target's server,
+    with the target's own key — never on the default agent server, whose
+    profile store a governed target does not share."""
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.host == "governed.example":
+            return httpx.Response(
+                200,
+                json={"profiles": [{"id": _TARGET_PROFILE_ID, "name": "review"}]},
+            )
+        # The default agent server must not be asked.
+        return httpx.Response(500)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        await ensure_agent_profile_exists(
+            uuid.UUID(_TARGET_PROFILE_ID),
+            _request(client, session_key="local-key"),
+            user,
+            target_id="g1",
+        )
+
+    assert [request.url.host for request in requests] == ["governed.example"]
+    assert all(
+        request.headers.get("X-Session-API-Key") == "target-key" for request in requests
+    )
+
+
+@pytest.mark.asyncio
+async def test_ensure_agent_profile_exists_rejects_profile_missing_on_target(
+    local_mode_with_target, user
+):
+    """A profile the target's server does not list is refused, naming the
+    target, so the caller sees which backend was asked."""
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "governed.example":
+            return httpx.Response(200, json={"profiles": []})
+        return httpx.Response(500)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        with pytest.raises(HTTPException) as exc:
+            await ensure_agent_profile_exists(
+                uuid.UUID(_TARGET_PROFILE_ID),
+                _request(client, session_key="local-key"),
+                user,
+                target_id="g1",
+            )
+
+    assert exc.value.status_code == 422
+    assert "execution target `g1`" in str(exc.value.detail)

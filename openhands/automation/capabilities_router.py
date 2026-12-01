@@ -224,6 +224,7 @@ async def validate_draft(
             request,
             user,
             runs_as_user_id=draft.run_as_user_id,
+            target_id=draft.target_id,
         )
     except HTTPException as e:
         if e.status_code == 422:
