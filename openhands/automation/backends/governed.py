@@ -77,7 +77,11 @@ from openhands.automation.utils.run_status_detail import (
 )
 from openhands.automation.utils.tarball_validation import parse_internal_upload_id
 from openhands.automation.utils.time import ensure_utc, utcnow
-from openhands.sdk.automation import AUTOMATION_ID_TAG, AUTOMATION_RUN_ID_TAG
+from openhands.sdk.automation import (
+    AUTOMATION_ID_TAG,
+    AUTOMATION_RUN_ID_TAG,
+    AUTOMATION_RUNTIME_TAG,
+)
 from openhands.sdk.plugin import PluginSourceError
 from openhands.sdk.secret import LookupSecret, SecretValue
 from openhands.workspace import RepoSource
@@ -795,14 +799,21 @@ class GovernedConversationBackend(ExecutionBackend):
         """
         target = self._require_target()
         preset = automation.preset_metadata or {}
+        # The governed server mints the conversation's memory token from these
+        # tags, so the skill can derive a stable key for this run.
+        tags = {
+            AUTOMATION_ID_TAG: str(automation.id),
+            AUTOMATION_RUN_ID_TAG: str(run.id),
+        }
+        if start.bundle is not None:
+            # A bundle run's conversation is the entrypoint's runtime, never a
+            # chat: the agent takes no turn there. The runtime tag keeps it out
+            # of every conversation list while its id still opens the
+            # transcript.
+            tags[AUTOMATION_RUNTIME_TAG] = "1"
         payload: dict[str, Any] = {
             "conversation_id": claim.conversation_id,
-            # The governed server mints the conversation's memory token from
-            # these tags, so the skill can derive a stable key for this run.
-            "tags": {
-                AUTOMATION_ID_TAG: str(automation.id),
-                AUTOMATION_RUN_ID_TAG: str(run.id),
-            },
+            "tags": tags,
         }
         if start.bundle is None:
             # An agent run starts from its task. A bundle run has no task —

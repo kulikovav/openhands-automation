@@ -46,7 +46,11 @@ from openhands.automation.utils.kv import verify_kv_token
 from openhands.automation.utils.tarball_validation import build_internal_url
 from openhands.automation.utils.time import utcnow
 from openhands.automation.watchdog import reconcile_governed_runs
-from openhands.sdk.automation import AUTOMATION_ID_TAG, AUTOMATION_RUN_ID_TAG
+from openhands.sdk.automation import (
+    AUTOMATION_ID_TAG,
+    AUTOMATION_RUN_ID_TAG,
+    AUTOMATION_RUNTIME_TAG,
+)
 from tests.private_git_server import PrivateGitServer, SecretStoreServer, make_bare_repo
 
 
@@ -768,6 +772,8 @@ class TestGovernedBundles:
         # A bundle run sends no prompt: the conversation is the entrypoint's
         # runtime, so its title carries the run it belongs to instead.
         assert "initial_message" not in payload
+        # The runtime may never show up as a chat in any conversation list.
+        assert payload["tags"][AUTOMATION_RUNTIME_TAG] == "1"
         assert server.titles == [{"title": f"Governed — run {str(run.id)[:8]}"}]
         stored = await reload_run(async_session_factory, run.id)
         assert stored.conversation_id == governed_conversation_id_for(run.id)
@@ -802,6 +808,7 @@ class TestGovernedBundles:
         # whose profile store does not hold the target server's ids.
         assert "AUTOMATION_AGENT_PROFILE_ID" not in bundle["env"]
         assert bundle["secret_env"] == {}
+        assert payload["tags"][AUTOMATION_RUNTIME_TAG] == "1"
 
     async def test_a_script_run_carries_the_automation_api_and_kv_token(
         self, async_session_factory, targets_env, tarball_store, monkeypatch
