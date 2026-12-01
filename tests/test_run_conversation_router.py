@@ -1,0 +1,207 @@
+"""Run conversations: a sandbox worker starts its conversations on the target.
+
+A governed run's worker cannot start a conversation in its own sandbox, because
+that sandbox is released with the run. It asks the service instead, with the
+run-scoped KV token from its bundle env. These tests hold the contract: the
+token alone authorizes, the start carries the run's profile and prompt, and a
+conversation belonging to another automation stays invisible.
+"""
+
+import json
+import uuid
+
+import httpx
+import pytest
+
+from openhands.automation.app import app
+from openhands.automation.auth import get_http_client
+from openhands.automation.config import clear_config_cache
+from openhands.automation.db import get_session
+from openhands.automation.models import (
+    Automation,
+    AutomationRun,
+    AutomationRunStatus,
+)
+from openhands.automation.utils.kv import create_kv_token
+from openhands.automation.utils.time import utcnow
+from openhands.sdk.automation import AUTOMATION_ID_TAG
+
+
+TEST_USER_ID = uuid.UUID("12345678-1234-5678-1234-567812345678")
+TEST_ORG_ID = uuid.UUID("87654321-4321-8765-4321-876543218765")
+TARGET_ID = "governed-1"
+TARGET_URL = "https://governed.example:8443"
+TARGET_SECRET = "sk-target-secret-do-not-leak"
+PROFILE_ID = "0a1b2c3d-0000-4000-8000-000000000042"
+KV_SECRET = "test-kv-secret-key-for-testing-only"
+TARGET_ENTRY = {
+    "id": TARGET_ID,
+    "name": "Governed Sandbox",
+    "url": TARGET_URL,
+    "api_key": TARGET_SECRET,
+    "agent_profile_id": PROFILE_ID,
+    "kinds": ["prompt", "script"],
+}
+
+CONVERSATIONS_URL = "/api/automation/v1/conversations"
+
+
+class _Target:
+    """The governed target's answers, and every request it was sent."""
+
+    def __init__(self, conversation_id: uuid.UUID, tags: dict[str, str]):
+        self.conversation_id = conversation_id
+        self.tags = tags
+        self.requests: list[httpx.Request] = []
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        if request.url.path == "/api/settings/secrets":
+            return httpx.Response(200, json={"secrets": []})
+        if request.url.path == "/api/conversations" and request.method == "POST":
+            return httpx.Response(201, json={"id": str(self.conversation_id)})
+        if request.url.path == f"/api/conversations/{self.conversation_id}":
+            return httpx.Response(
+                200,
+                json={
+                    "id": str(self.conversation_id),
+                    "tags": self.tags,
+                    "execution_status": "running",
+                },
+            )
+        return httpx.Response(404, json={"detail": "not found"})
+
+    def posts(self) -> list[dict]:
+        return [
+            json.loads(request.content)
+            for request in self.requests
+            if request.url.path == "/api/conversations" and request.method == "POST"
+        ]
+
+
+@pytest.fixture(autouse=True)
+def target_config(monkeypatch):
+    """One governed target, and the secret the run-scoped tokens are signed with."""
+    monkeypatch.setenv("AUTOMATION_TARGETS", json.dumps([TARGET_ENTRY]))
+    monkeypatch.setenv("AUTOMATION_KV_SECRET", KV_SECRET)
+    clear_config_cache()
+    yield
+    clear_config_cache()
+
+
+@pytest.fixture
+async def client(async_session, async_session_factory, async_engine, target):
+    """The app with the target's transport in place of the shared HTTP client."""
+
+    async def override_get_session():
+        yield async_session
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(target.handler)
+    ) as target_client:
+        app.dependency_overrides[get_session] = override_get_session
+        app.dependency_overrides[get_http_client] = lambda: target_client
+        app.state.engine = async_engine
+        app.state.session_factory = async_session_factory
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as http:
+            yield http
+    app.dependency_overrides.clear()
+
+
+@pytest.fixture
+async def run_with_token(async_session, target):
+    """An automation and a governed run of it, plus that run's KV token."""
+    automation = Automation(
+        user_id=TEST_USER_ID,
+        org_id=TEST_ORG_ID,
+        name="PR reviewer",
+        trigger={"type": "cron", "schedule": "0 9 * * *", "timezone": "UTC"},
+        tarball_path="s3://bucket/code.tar.gz",
+        entrypoint="uv run worker.py",
+    )
+    async_session.add(automation)
+    await async_session.flush()
+    run = AutomationRun(
+        automation=automation,
+        status=AutomationRunStatus.RUNNING,
+        started_at=utcnow(),
+        target_id=TARGET_ID,
+        target_name="Governed Sandbox",
+    )
+    async_session.add(run)
+    await async_session.commit()
+    token = create_kv_token(KV_SECRET, automation_id=automation.id, run_id=run.id)
+    target.tags = {AUTOMATION_ID_TAG: str(automation.id)}
+    return automation, run, {"Authorization": f"Bearer {token}"}
+
+
+@pytest.fixture
+def target() -> _Target:
+    """The governed target's answers; the run's token names its automation."""
+    return _Target(uuid.uuid4(), {})
+
+
+async def test_a_run_starts_its_conversation_with_its_profile_and_prompt(
+    client, target, run_with_token
+):
+    # Arrange
+    automation, _, headers = run_with_token
+
+    # Act
+    response = await client.post(
+        CONVERSATIONS_URL,
+        headers=headers,
+        json={
+            "conversation_id": str(target.conversation_id),
+            "prompt": "Review PR #286",
+        },
+    )
+
+    # Assert
+    assert response.status_code == 201
+    assert response.json() == {
+        "conversation_id": str(target.conversation_id),
+        "execution_status": "running",
+        "created": True,
+    }
+    [payload] = target.posts()
+    assert payload["conversation_id"] == str(target.conversation_id)
+    assert payload["tags"] == {AUTOMATION_ID_TAG: str(automation.id)}
+    assert payload["agent_profile_id"] == PROFILE_ID
+    assert payload["initial_message"]["content"] == [
+        {"type": "text", "text": "Review PR #286"}
+    ]
+    assert payload["initial_message"]["run"] is True
+
+
+async def test_a_user_credential_cannot_start_a_conversation(client, target):
+    # Act
+    response = await client.post(
+        CONVERSATIONS_URL,
+        json={
+            "conversation_id": str(target.conversation_id),
+            "prompt": "Review PR #286",
+        },
+    )
+
+    # Assert
+    assert response.status_code == 401
+    assert target.posts() == []
+
+
+async def test_another_automations_conversation_is_not_found(
+    client, target, run_with_token
+):
+    # Arrange
+    target.tags = {AUTOMATION_ID_TAG: str(uuid.uuid4())}
+    _, _, headers = run_with_token
+
+    # Act
+    response = await client.get(
+        f"{CONVERSATIONS_URL}/{target.conversation_id}", headers=headers
+    )
+
+    # Assert
+    assert response.status_code == 404
