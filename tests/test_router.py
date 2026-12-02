@@ -1172,7 +1172,7 @@ class TestCreateAutomation:
     async def test_inactive_template_install_still_returns_existing(
         self, async_client, async_session
     ):
-        """A disabled install is still an install: the create replays it, 200."""
+        """A disabled install is still an install: the same enable replays it."""
         installed = self._template_row(AutomationState.INACTIVE)
         async_session.add(installed)
         await async_session.commit()
@@ -1181,7 +1181,7 @@ class TestCreateAutomation:
             "/api/automation/v1",
             json={
                 "name": "Again",
-                "trigger": {"type": "cron", "schedule": "*/5 * * * *"},
+                "trigger": installed.trigger,
                 "tarball_path": "s3://bucket/path/to/bundle.tar.gz",
                 "entrypoint": "uv run main.py",
                 "template": {"id": "tpl-drafted", "version": "1"},

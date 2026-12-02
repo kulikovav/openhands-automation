@@ -709,11 +709,17 @@ async def create_automation_from_prompt(
         session, user.org_id, body.factory_id, body.outcome_parsers
     )
 
-    # Idempotent creation: enabling the same extension template twice returns
-    # the existing automation unchanged instead of creating a duplicate.
+    # Idempotent creation: the same extension template install returns the
+    # existing automation unchanged instead of creating a duplicate; different
+    # answers are a new install of the entry.
     if body.template is not None:
         existing = await find_existing_template_automation(
-            session, user.org_id, user.user_id, body.template.id, body.target_id
+            session,
+            user.org_id,
+            user.user_id,
+            body.template,
+            body.trigger.model_dump(),
+            body.target_id,
         )
         if existing is not None:
             reject_factory_conflict(existing, body.factory_id)
@@ -1283,11 +1289,17 @@ async def create_automation_from_plugin(
         session, user.org_id, body.factory_id, body.outcome_parsers
     )
 
-    # Idempotent creation: enabling the same extension template twice returns
-    # the existing automation unchanged instead of creating a duplicate.
+    # Idempotent creation: the same extension template install returns the
+    # existing automation unchanged instead of creating a duplicate; different
+    # answers are a new install of the entry.
     if body.template is not None:
         existing = await find_existing_template_automation(
-            session, user.org_id, user.user_id, body.template.id, body.target_id
+            session,
+            user.org_id,
+            user.user_id,
+            body.template,
+            body.trigger.model_dump(),
+            body.target_id,
         )
         if existing is not None:
             reject_factory_conflict(existing, body.factory_id)
