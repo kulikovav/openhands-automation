@@ -1,8 +1,9 @@
-"""Template dedupe is per member, not per org (#750).
+"""Template dedupe is per member and per install, not per org (#750).
 
 Two members of one org enabling the same catalog template each get their own
 automation, owned by and running as them, built from what they sent. A member
-enabling a template they already enabled still gets their own back with a 200.
+repeating one enable still gets their own back with a 200. A member enabling the
+same template with different answers gets a second automation.
 """
 
 import json
@@ -211,17 +212,71 @@ async def test_same_member_enabling_again_gets_their_own_back(
 async def test_same_member_replays_across_endpoints(
     async_client: httpx.AsyncClient,
 ) -> None:
-    """A template a member enabled as a prompt preset replays on the bundle path."""
+    """The same install enabled as a prompt preset replays on the bundle path."""
     sign_in(FIRST_MEMBER)
     path, body = prompt_preset(FIRST, Path("."))
     first = await async_client.post(path, json=body)
     assert first.status_code == 201
 
-    path, body = bundle(SECOND, Path("."))
+    path, body = bundle(FIRST, Path("."))
     replay = await async_client.post(path, json=body)
 
     assert replay.status_code == 200
     assert replay.json()["id"] == first.json()["id"]
+
+
+@ENDPOINTS
+async def test_second_configuration_of_one_template_creates_a_new_automation(
+    async_client: httpx.AsyncClient, agent_profiles_api, tmp_path, build: Builder
+) -> None:
+    """A second repository or schedule is a new install, not a replay.
+
+    Editing a bundled automation is not possible in the Canvas, so a member
+    enables the same entry again with different answers. The service must create
+    a second automation instead of returning the first one's id.
+    """
+    plugin = write_plugin(tmp_path)
+    headers = agent_profiles_api.caller_auth
+    sign_in(SECOND_MEMBER)
+
+    path, body = build(FIRST, plugin)
+    first = await async_client.post(path, json=body, headers=headers)
+    assert first.status_code == 201, first.text
+
+    path, body = build(SECOND, plugin)
+    second = await async_client.post(path, json=body, headers=headers)
+
+    assert second.status_code == 201, second.text
+    assert second.json()["id"] != first.json()["id"]
+    assert second.json()["preset_metadata"]["template"]["config"] == {
+        "feeds": SECOND["feeds"]
+    }
+    listing = await async_client.get(BASE)
+    assert listing.json()["total"] == 2
+
+
+async def test_same_configuration_on_another_schedule_creates_a_new_automation(
+    async_client: httpx.AsyncClient,
+) -> None:
+    """The trigger is part of the install, not provenance: two schedules, two rows."""
+    sign_in(FIRST_MEMBER)
+    path, body = bundle(FIRST, Path("."))
+    first = await async_client.post(path, json=body)
+    assert first.status_code == 201
+
+    second_body = {
+        **body,
+        "trigger": _cron({**FIRST, "schedule": "*/5 * * * *"}),
+    }
+    second = await async_client.post(path, json=second_body)
+
+    assert second.status_code == 201, second.text
+    assert second.json()["id"] != first.json()["id"]
+    assert second.json()["preset_metadata"]["template"]["config"] == {
+        "feeds": FIRST["feeds"]
+    }
+    listing = await async_client.get(BASE)
+    assert listing.json()["total"] == 2
 
 
 async def test_members_still_manage_each_others_installs(

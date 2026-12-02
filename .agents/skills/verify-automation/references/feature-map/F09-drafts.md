@@ -273,7 +273,8 @@ Preconditions:
   `state=DRAFT` rows, so every template-aware create (`POST /v1`,
   `/v1/plugin-spec`, `/v1/preset/prompt`, `/v1/preset/plugin`) ignores draft
   test artifacts, while an installed ACTIVE or INACTIVE automation from the
-  same template is still returned with `200`.
+  same template install (same config and trigger) is still returned with
+  `200`.
 
 ## Gotchas
 

@@ -633,11 +633,14 @@ path gained is the catalog contract the presets already had:
 - **`template` provenance** (`TemplateProvenance` in `schemas.py`), accepted by
   all three creation endpoints and stored under `preset_metadata["template"]`.
   `find_existing_template_automation` (`utils/templates.py`) is consulted first,
-  so a factory automation enabling an entry twice gets their existing non-draft automation
+  so a member repeating one enable gets their existing non-draft automation
   back with a 200 (a draft test's hidden DRAFT artifact is not an install).
-  The lookup is per factory automation (`created_by_user_id`), not per org: another
-  factory automation enabling the same entry gets their own automation, running as them.
-  It also skips an install the factory automation can no longer see (`visible_to`) or that
+  The install is the template id plus the submitted config and supplied
+  trigger: enabling the entry for another repository or schedule creates a
+  second automation, and the version is provenance rather than identity.
+  The lookup is per member (`created_by_user_id`), not per org: another
+  member enabling the same entry gets their own automation, running as them.
+  It also skips an install the caller can no longer see (`visible_to`) or that
   no longer runs for them (a manager moved it to run as themselves; a service
   account counts only for a `manage_automations` caller), so they get a new
   install. A re-enable that names a `visibility` or `run_as_user_id` the
