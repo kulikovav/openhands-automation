@@ -303,12 +303,18 @@ async def create_automation(
         session, user.org_id, body.factory_id, body.outcome_parsers
     )
 
-    # Enabling the same template twice returns the existing automation rather
-    # than a duplicate. Before tarball validation, so a repeat enable costs one
-    # query and leaves the new upload unreferenced rather than adopting it.
+    # Enabling the same template install twice returns the existing automation
+    # rather than a duplicate; a different configuration is a new install. Before
+    # tarball validation, so a repeat enable costs one query and leaves the new
+    # upload unreferenced rather than adopting it.
     if body.template is not None:
         existing = await find_existing_template_automation(
-            session, user.org_id, user.user_id, body.template.id, body.target_id
+            session,
+            user.org_id,
+            user.user_id,
+            body.template,
+            body.trigger.model_dump(),
+            body.target_id,
         )
         if existing is not None:
             reject_factory_conflict(existing, body.factory_id)
@@ -417,7 +423,11 @@ async def create_automation_from_plugin_spec(
     )
     if body.template is not None:
         existing = await find_existing_template_automation(
-            session, user.org_id, user.user_id, body.template.id
+            session,
+            user.org_id,
+            user.user_id,
+            body.template,
+            body.trigger.model_dump() if body.trigger is not None else None,
         )
         if existing is not None:
             reject_factory_conflict(existing, body.factory_id)
