@@ -92,6 +92,7 @@ async def make_script_run(
     tarball_path: str,
     timeout_at=None,
     automation_id: uuid.UUID | None = None,
+    kind: str = "script",
 ) -> AutomationRun:
     async with session_factory() as session:
         automation = Automation(
@@ -100,7 +101,11 @@ async def make_script_run(
             created_by_user_id=TEST_USER_ID,
             org_id=TEST_ORG_ID,
             name="Job Bundle",
-            preset_metadata={"template": {"id": "job-bundle", "version": "1.0.0"}},
+            preset_metadata=(
+                {"template": {"id": "job-bundle", "version": "1.0.0"}}
+                if kind == "script"
+                else None
+            ),
             trigger={"type": "cron", "schedule": "0 9 * * 1", "timezone": "UTC"},
             tarball_path=tarball_path,
             entrypoint="python3 main.py",
@@ -186,6 +191,31 @@ async def dispatch(run, session_factory, client):
 
 
 class TestJobDispatch:
+    @pytest.mark.parametrize("kind", ["script", "custom_tarball"])
+    async def test_target_routes_new_stored_bundles_to_jobs_without_enrollment(
+        self, async_session_factory, tarball_store, monkeypatch, kind
+    ):
+        tarball_store.read.return_value = BUNDLE_BYTES
+        run = await make_script_run(
+            async_session_factory,
+            tarball_path=await store_upload(async_session_factory),
+            kind=kind,
+        )
+        configure_target(
+            monkeypatch,
+            run.automation_id,
+            job_automation_ids=[],
+            job_bundle_default=True,
+            kinds=[kind],
+        )
+        server = FakeJobServer()
+
+        async with server.client() as client:
+            await dispatch(run, async_session_factory, client)
+
+        assert server.requests[-1] == ("PUT", f"/api/automation-jobs/{run.id}")
+        assert (await reload_run(async_session_factory, run.id)).conversation_id is None
+
     async def test_simultaneous_dispatches_send_one_put(
         self, async_session_factory, tarball_store, monkeypatch
     ):

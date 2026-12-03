@@ -147,7 +147,9 @@ async def get_capabilities(
     targets = list(get_targets().values())
     if targets:
         features.append("governedTargets")
-    if any(target.job_automation_ids for target in targets):
+    if any(
+        target.job_bundle_default or target.job_automation_ids for target in targets
+    ):
         features.append("governedAutomationJobs")
 
     return CapabilitiesResponse(

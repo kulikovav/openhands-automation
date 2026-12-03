@@ -1,8 +1,7 @@
 """Registry of configured execution targets (``AUTOMATION_TARGETS``).
 
-A target names one governed Agent Server an automation can run on: the run is
-dispatched as a single Agent Server conversation there instead of the bash
-entrypoint. The registry parses and validates the JSON array and resolves
+A target names one governed Agent Server an automation can run on. The
+registry parses and validates the JSON array and resolves
 targets for validation, dispatch and capability reporting. It never logs or
 returns ``api_key``.
 """
@@ -51,10 +50,10 @@ TARGET_ENTRY_KEYS: Final[frozenset[str]] = frozenset(
         "policy_id",
         "agent_profile_id",
         "kinds",
-        # Job mode is an explicit operator opt-in per automation identity; the
-        # job key is separate from the Agent Server session key.
+        # The job key is separate from the Agent Server session key.
         "job_api_key",
         "job_automation_ids",
+        "job_bundle_default",
     }
 )
 _REQUIRED_ENTRY_KEYS: Final[frozenset[str]] = frozenset(
@@ -105,9 +104,9 @@ class AutomationTarget:
     # ``job_automation_ids`` is non-empty; never the Agent Server session key,
     # and never returned or logged.
     job_api_key: str | None = None
-    # Automation identities the operator opted into job mode. Empty means the
-    # target runs every automation on the legacy conversation route.
+    # Explicit enrollment can be used before switching all stored bundles.
     job_automation_ids: frozenset[str] = frozenset()
+    job_bundle_default: bool = False
 
     @property
     def allowed_kinds(self) -> tuple[AutomationKind, ...]:
@@ -224,9 +223,13 @@ def parse_targets(raw: str) -> dict[str, AutomationTarget]:
         # which keeps the key so in-flight jobs can still be cleaned.
         if job_api_key is not None and job_api_key == entry["api_key"]:
             raise TargetConfigError(f"{where}: job_api_key must differ from api_key")
-        if job_automation_ids and job_api_key is None:
+        job_bundle_default = entry.get("job_bundle_default", False)
+        if not isinstance(job_bundle_default, bool):
+            raise TargetConfigError(f"{where}: job_bundle_default must be a boolean")
+        if (job_automation_ids or job_bundle_default) and job_api_key is None:
             raise TargetConfigError(
-                f"{where}: job_api_key is required when job_automation_ids is non-empty"
+                f"{where}: job_api_key is required for job enrollment "
+                "or job_bundle_default"
             )
         kinds = entry.get("kinds")
         if kinds is not None:
@@ -257,6 +260,7 @@ def parse_targets(raw: str) -> dict[str, AutomationTarget]:
             kinds=kinds,
             job_api_key=job_api_key,
             job_automation_ids=job_automation_ids,
+            job_bundle_default=job_bundle_default,
         )
     return targets
 
@@ -354,20 +358,22 @@ def job_eligibility(
 ) -> JobEligibility:
     """Whether a run uses job mode, decided once for setup, test and dispatch.
 
-    No opt-in keeps the legacy conversation route. An opted-in automation must
-    be a ``script`` from a stored upload: a job has no agent runtime to fetch an
-    external URL, and prompt or plugin runs need one. An opted-in run that fails
-    this rule is unavailable, not legacy: the caller reports ``reason`` and must
-    not run it elsewhere.
+    Targets can switch their stored script and custom bundle entrypoints as a
+    group or enroll individual automation IDs. Prompt and plugin runs still
+    use conversations. A bundle routed to a job must come from a stored upload.
     """
-    if target is None or not target.is_job_automation(automation_id):
+    if target is None or not (
+        target.is_job_automation(automation_id)
+        or (target.job_bundle_default and kind in BUNDLE_KINDS)
+    ):
         return JobEligibility(eligible=False, opted_in=False)
-    if kind != "script":
+    if kind not in BUNDLE_KINDS:
         return JobEligibility(
             eligible=False,
             opted_in=True,
             reason=(
-                f"Job mode runs script automations only; this automation is {kind!r}."
+                "Job mode runs script and custom bundle automations only; "
+                f"this automation is {kind!r}."
             ),
         )
     if parse_internal_upload_id(tarball_path or "") is None:
@@ -465,20 +471,19 @@ def validate_run_shape(
     """
     if target is None:
         return
-    if automation_id is not None:
-        eligibility = job_eligibility(
-            target,
-            automation_id=automation_id,
-            kind=kind,
-            tarball_path=tarball_path,
+    eligibility = job_eligibility(
+        target,
+        automation_id=automation_id,
+        kind=kind,
+        tarball_path=tarball_path,
+    )
+    if eligibility.unavailable:
+        raise target_field_error(
+            field,
+            CODE_JOB_MODE_UNSUPPORTED,
+            eligibility.reason
+            or "This automation cannot run in job mode on this target.",
         )
-        if eligibility.unavailable:
-            raise target_field_error(
-                field,
-                CODE_JOB_MODE_UNSUPPORTED,
-                eligibility.reason
-                or "This automation cannot run in job mode on this target.",
-            )
     if (
         kind == "plugin"
         and plugin_spec is None

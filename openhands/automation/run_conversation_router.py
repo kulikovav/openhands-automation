@@ -1,10 +1,8 @@
 """Conversation dispatch for a worker inside a governed automation sandbox.
 
-A governed run executes its bundle in a conversation's sandbox. A worker in
-that sandbox can read and write its per-run KV state, but the sandbox cannot
-reach the target's control plane, and its runtime is released when the
-entrypoint exits. A conversation the worker starts itself would therefore die
-with the run.
+A bundle worker can read and write its per-run KV state. Its sandbox cannot
+reach the target's control plane, and the target releases the sandbox after
+the entrypoint exits.
 
 This router lets such a worker ask for a conversation *on the target* instead.
 The request carries the run-scoped KV token, which names the automation and
@@ -195,7 +193,12 @@ async def _post_turn(
             "run": True,
         }
     try:
-        response = await client.post(url, json=json, headers=_headers(scope))
+        response = await client.post(
+            url,
+            json=json,
+            headers=_headers(scope),
+            timeout=get_config().http.http_long_timeout,
+        )
     except httpx.HTTPError as exc:
         raise _upstream("The target did not answer the turn") from exc
     if response.status_code == status.HTTP_409_CONFLICT:
@@ -268,6 +271,7 @@ async def start_conversation(
             f"{scope.target.url}/api/conversations",
             json=payload,
             headers=_headers(scope),
+            timeout=get_config().http.http_long_timeout,
         )
     except httpx.HTTPError as exc:
         raise _upstream("The target did not answer the conversation start") from exc

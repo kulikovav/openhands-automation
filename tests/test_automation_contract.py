@@ -121,7 +121,8 @@ ANSIBLE_SHAPES = {
     that:
       - verify_automation_targets.entry_keys | default([]) ==
         ['agent_profile_id', 'api_key', 'capability', 'id', 'job_api_key',
-        'job_automation_ids', 'kinds', 'name', 'origin', 'policy_id', 'url']
+        'job_automation_ids', 'job_bundle_default', 'kinds', 'name',
+        'origin', 'policy_id', 'url']
       - >-
         ['script', 'custom_tarball']
         | intersect(agent_canvas_automation_target_kinds) | length == 0
