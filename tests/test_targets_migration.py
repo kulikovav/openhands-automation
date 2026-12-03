@@ -38,7 +38,13 @@ def test_upgrade_adds_target_columns_on_an_empty_database(tmp_path):
     engine.dispose()
 
     assert "target_id" in automation_columns
-    assert {"target_id", "target_name", "execution_claim"} <= run_columns
+    assert {
+        "target_id",
+        "target_name",
+        "execution_claim",
+        "execution_mode",
+        "execution_output",
+    } <= run_columns
 
     # A pre-existing row keeps null targets: the deployment default.
     with sqlite3.connect(db_path) as con:
@@ -96,7 +102,7 @@ def test_upgrade_from_the_pre_136_fork_keeps_existing_columns(tmp_path):
 
     with sqlite3.connect(tmp_path / "legacy-fork.db") as con:
         version = con.execute("SELECT version_num FROM alembic_version").fetchone()
-    assert version == ("046",)
+    assert version == ("047",)
 
 
 def test_downgrade_removes_target_columns(tmp_path):

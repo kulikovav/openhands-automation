@@ -7,6 +7,7 @@
   "default_kinds": [
     "prompt"
   ],
+  "job_capability": "governed_automation_job_v1",
   "kinds": [
     "prompt",
     "script",
@@ -31,6 +32,8 @@
     "api_key",
     "capability",
     "id",
+    "job_api_key",
+    "job_automation_ids",
     "kinds",
     "name",
     "origin",
