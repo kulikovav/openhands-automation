@@ -37,12 +37,16 @@ from sqlalchemy.orm import selectinload
 
 from openhands.automation.backends import ExecutionBackend, get_backend
 from openhands.automation.backends.governed import (
+    GOVERNED_START_GRACE_SECONDS,
     ExecutionClaim,
     GovernedConversationBackend,
     TranscriptOutcome,
+    finish_job_run,
+    record_job_cleanup,
     release_conversation,
     transcript_status_detail,
 )
+from openhands.automation.backends.job import JobObservation, JobState, output_artifact
 from openhands.automation.backends.local import local_runs_root
 from openhands.automation.config import Settings, get_config
 from openhands.automation.models import (
@@ -661,10 +665,17 @@ async def _reconcile_governed_run(
     if claim is None:
         return False
     backend = get_backend(run)
-    async with session_factory() as session:
-        retain_transcript = await _get_automation_retain_transcript(session, run)
-
     if not isinstance(backend, GovernedConversationBackend) or backend.target is None:
+        if claim.is_job:
+            return await _fail_job_run(
+                session_factory,
+                run,
+                detail=f"Execution target {run.target_id!r} is no longer configured",
+                code="target_unavailable",
+                kind=RunStatusDetailKind.ENVIRONMENT_UNAVAILABLE,
+                extra=extra,
+                cleanup_pending=claim.job_id is not None,
+            )
         await mark_run_terminal(
             session_factory,
             run,
@@ -693,12 +704,39 @@ async def _reconcile_governed_run(
         )
         return True
 
+    if claim.is_job:
+        return await _reconcile_job_run(
+            session_factory, run, client, backend, claim, extra
+        )
+
+    async with session_factory() as session:
+        retain_transcript = await _get_automation_retain_transcript(session, run)
+
+    conversation_id = claim.conversation_id
+    if conversation_id is None:
+        await mark_run_terminal(
+            session_factory,
+            run,
+            AutomationRunStatus.FAILED,
+            "The execution claim carries no conversation id",
+            status_detail=make_run_status_detail(
+                phase=RunStatusPhase.VERIFICATION,
+                kind=RunStatusDetailKind.UNKNOWN,
+                detail="The execution claim carries no conversation id",
+                transient=False,
+                source="automation_service",
+                operation="reconcile_governed_run",
+                code="conversation_error",
+            ),
+        )
+        return True
+
     # Timeout path: interrupt the conversation, then release it — the
     # governed mapping of stopping the run's bash command.
     now = utcnow()
     if run.timeout_at is not None and ensure_utc(run.timeout_at) <= now:
         try:
-            await backend.interrupt(client, claim.conversation_id)
+            await backend.interrupt(client, conversation_id)
         except Exception as e:
             logger.warning("Interrupt at timeout failed: %s", e, extra=extra)
         await release_conversation(
@@ -737,7 +775,7 @@ async def _reconcile_governed_run(
     # outcome is the run's terminal state.
     if claim.entrypoint_command_id is not None:
         outcome = await backend.fetch_entrypoint_outcome(
-            client, claim.conversation_id, claim.entrypoint_command_id
+            client, conversation_id, claim.entrypoint_command_id
         )
         if outcome is not None:
             if outcome.exit_code != 0:
@@ -769,7 +807,7 @@ async def _reconcile_governed_run(
             )
             return True
 
-    state = await backend.fetch_conversation_state(client, claim.conversation_id)
+    state = await backend.fetch_conversation_state(client, conversation_id)
     if state.kind == "running":
         return False
 
@@ -841,6 +879,272 @@ async def _reconcile_governed_run(
         kind=kind_by_code.get(state.code or "", RunStatusDetailKind.EXECUTION_ERROR),
         extra=extra,
     )
+    return True
+
+
+def _job_start_pending_within_grace(claim: ExecutionClaim) -> bool:
+    """Whether a 404 may still mean the job start is provisioning."""
+    try:
+        claimed_at = ensure_utc(datetime.fromisoformat(claim.claimed_at))
+    except ValueError:
+        return False
+    return (utcnow() - claimed_at).total_seconds() < GOVERNED_START_GRACE_SECONDS
+
+
+async def _reconcile_job_run(
+    session_factory: async_sessionmaker[AsyncSession],
+    run: AutomationRun,
+    client: httpx.AsyncClient,
+    backend: GovernedConversationBackend,
+    claim: ExecutionClaim,
+    extra: dict[str, Any],
+) -> bool:
+    """Reconcile one job claim by the target's run-scoped job record.
+
+    The target is the source of truth. A transient read leaves the run RUNNING
+    and retries on the next pass; the stored deadline bounds the wait. A
+    terminal observation stores the bounded output with the terminal status.
+    Cleanup happens once, here, and a failure leaves the janitor's due stamp.
+    """
+    if claim.job_id is None:
+        await _fail_job_run(
+            session_factory,
+            run,
+            detail="The job claim carries no job id",
+            code="job_result_unavailable",
+            kind=RunStatusDetailKind.UNKNOWN,
+            extra=extra,
+        )
+        return True
+
+    now = utcnow()
+    deadline_passed = run.timeout_at is not None and ensure_utc(run.timeout_at) <= now
+    observation = await backend.fetch_job_state(client, claim.job_id)
+    if observation is None:
+        if deadline_passed:
+            await _timeout_job_run(session_factory, run, client, backend, claim, extra)
+            return True
+        return False
+
+    if observation.missing and _job_start_pending_within_grace(claim):
+        if deadline_passed:
+            await _timeout_job_run(session_factory, run, client, backend, claim, extra)
+            return True
+        return False
+    if observation.missing:
+        observation = JobObservation(state=JobState.RESULT_UNAVAILABLE)
+
+    if not observation.state.terminal:
+        if deadline_passed:
+            await _timeout_job_run(session_factory, run, client, backend, claim, extra)
+            return True
+        return False
+
+    artifact = output_artifact(
+        observation,
+        max_chars=get_config().sandbox.job_output_max_chars,
+        stored_at=utcnow().isoformat(),
+    )
+    if observation.state is JobState.EXITED and observation.exit_code == 0:
+        if not await finish_job_run(
+            session_factory,
+            run,
+            AutomationRunStatus.COMPLETED,
+            output=artifact,
+            cleanup_pending=observation.cleanup_pending,
+        ):
+            return False
+        await record_first_run_outcome(
+            run, run.status, "watchdog", session_factory=session_factory
+        )
+        await capture_automation_event(
+            "automation_run_completed",
+            automation=_loaded_automation(run),
+            run=run,
+            session_factory=session_factory,
+            properties={"trigger_source": "watchdog"},
+        )
+        logger.info("Governed job completed (exit 0)", extra=extra)
+    elif observation.state is JobState.CANCELLED:
+        if not await finish_job_run(
+            session_factory,
+            run,
+            AutomationRunStatus.CANCELLED,
+            output=artifact,
+            cleanup_pending=observation.cleanup_pending,
+            error_detail="Cancelled on its target",
+            status_detail=make_run_status_detail(
+                phase=RunStatusPhase.VERIFICATION,
+                kind=RunStatusDetailKind.UNKNOWN,
+                detail="Cancelled on its target",
+                transient=False,
+                source="agent_server",
+                operation="reconcile_job_run",
+                code="job_cancelled",
+                previous=run.status_detail,
+            ),
+        ):
+            return False
+        await capture_automation_event(
+            "automation_run_cancelled",
+            automation=_loaded_automation(run),
+            run=run,
+            session_factory=session_factory,
+            properties={"trigger_source": "watchdog"},
+        )
+        logger.info("Governed job was cancelled on its target", extra=extra)
+    else:
+        detail, code, kind = _job_failure(observation)
+        if not await _fail_job_run(
+            session_factory,
+            run,
+            detail=detail,
+            code=code,
+            kind=kind,
+            extra=extra,
+            output=artifact,
+            cleanup_pending=observation.cleanup_pending,
+        ):
+            return False
+
+    if observation.cleanup_pending:
+        cleaned = await backend.cancel_job(client, claim.job_id)
+        await record_job_cleanup(
+            session_factory,
+            run,
+            pending=not cleaned,
+            error=None if cleaned else "The target did not confirm job cleanup",
+        )
+    else:
+        await record_job_cleanup(
+            session_factory,
+            run,
+            pending=False,
+        )
+    return True
+
+
+async def _timeout_job_run(
+    session_factory: async_sessionmaker[AsyncSession],
+    run: AutomationRun,
+    client: httpx.AsyncClient,
+    backend: GovernedConversationBackend,
+    claim: ExecutionClaim,
+    extra: dict[str, Any],
+) -> None:
+    """Stop a job past its deadline and record the timeout distinctly."""
+    detail = "The job did not report a terminal result before its deadline"
+    if not await finish_job_run(
+        session_factory,
+        run,
+        AutomationRunStatus.FAILED,
+        error_detail=f"Timed out: {detail}",
+        cleanup_pending=claim.job_id is not None,
+        status_detail=make_run_status_detail(
+            phase=RunStatusPhase.VERIFICATION,
+            kind=RunStatusDetailKind.TIMEOUT,
+            detail=detail,
+            transient=False,
+            source="automation_service",
+            operation="reconcile_job_run",
+            code="job_timed_out",
+            previous=run.status_detail,
+        ),
+    ):
+        return
+    cleaned = await backend.cancel_job(client, claim.job_id) if claim.job_id else True
+    await record_first_run_outcome(
+        run, run.status, "watchdog", session_factory=session_factory
+    )
+    await record_job_cleanup(
+        session_factory,
+        run,
+        pending=not cleaned,
+        error=None if cleaned else "The target did not confirm job cleanup",
+    )
+    await capture_automation_event(
+        "automation_run_failed",
+        automation=_loaded_automation(run),
+        run=run,
+        session_factory=session_factory,
+        properties={"trigger_source": "watchdog", "failure_kind": "job_timed_out"},
+    )
+    logger.warning(
+        "Governed job timed out; cleanup pending=%s", not cleaned, extra=extra
+    )
+
+
+def _job_failure(
+    observation: JobObservation,
+) -> tuple[str, str, RunStatusDetailKind]:
+    """A job's failure detail, code and kind, with no log content."""
+    if observation.state is JobState.EXITED:
+        return (
+            f"Automation entrypoint exited with code {observation.exit_code}",
+            "job_exited",
+            RunStatusDetailKind.EXECUTION_ERROR,
+        )
+    if observation.state is JobState.TIMED_OUT:
+        return (
+            "The job timed out on its target",
+            "job_timed_out",
+            RunStatusDetailKind.TIMEOUT,
+        )
+    if observation.state is JobState.PREPARATION_FAILED:
+        return (
+            observation.detail or "The target could not prepare the job",
+            "job_preparation_failed",
+            RunStatusDetailKind.ENVIRONMENT_UNAVAILABLE,
+        )
+    return (
+        observation.detail or "The target no longer holds the job result",
+        "job_result_unavailable",
+        RunStatusDetailKind.ENVIRONMENT_UNAVAILABLE,
+    )
+
+
+async def _fail_job_run(
+    session_factory: async_sessionmaker[AsyncSession],
+    run: AutomationRun,
+    *,
+    detail: str,
+    code: str,
+    kind: RunStatusDetailKind,
+    extra: dict[str, Any],
+    output: dict[str, Any] | None = None,
+    cleanup_pending: bool = False,
+) -> bool:
+    """Mark a job run FAILED and report it. Cleanup is the caller's step."""
+    if not await finish_job_run(
+        session_factory,
+        run,
+        AutomationRunStatus.FAILED,
+        output=output,
+        cleanup_pending=cleanup_pending,
+        error_detail=detail,
+        status_detail=make_run_status_detail(
+            phase=RunStatusPhase.VERIFICATION,
+            kind=kind,
+            detail=detail,
+            transient=False,
+            source="agent_server",
+            operation="reconcile_job_run",
+            code=code,
+            previous=run.status_detail,
+        ),
+    ):
+        return False
+    await record_first_run_outcome(
+        run, run.status, "watchdog", session_factory=session_factory
+    )
+    await capture_automation_event(
+        "automation_run_failed",
+        automation=_loaded_automation(run),
+        run=run,
+        session_factory=session_factory,
+        properties={"trigger_source": "watchdog", "failure_kind": code},
+    )
+    logger.warning("Governed job failed (%s): %s", code, detail, extra=extra)
     return True
 
 
@@ -1310,6 +1614,48 @@ async def prune_integration_events(
     return result.rowcount
 
 
+JOB_OUTPUT_PRUNE_BATCH_SIZE: Final[int] = 200
+
+
+async def prune_job_outputs(session_factory: async_sessionmaker[AsyncSession]) -> int:
+    """Replace a job's stored output past retention with an expired marker.
+
+    The logs route also enforces the same limit on read; this sweep is what
+    releases the bytes. The marker keeps 'expired' distinguishable from a job
+    that never produced output.
+    """
+    days = get_config().sandbox.job_output_retention_days
+    if days <= 0:
+        return 0
+    cutoff = utcnow() - timedelta(days=days)
+    async with session_factory() as session:
+        set_audit_actor(session, SYSTEM_ACTOR)
+        due_ids = list(
+            (
+                await session.execute(
+                    select(AutomationRun.id)
+                    .where(
+                        AutomationRun.execution_output.isnot(None),
+                        AutomationRun.completed_at.isnot(None),
+                        AutomationRun.completed_at < cutoff,
+                    )
+                    .limit(JOB_OUTPUT_PRUNE_BATCH_SIZE)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if not due_ids:
+            return 0
+        await session.execute(
+            update(AutomationRun)
+            .where(AutomationRun.id.in_(due_ids))
+            .values(execution_output={"state": "expired"})
+        )
+        await session.commit()
+    return len(due_ids)
+
+
 async def cleanup_due_sandboxes(
     session_factory: async_sessionmaker[AsyncSession],
 ) -> int:
@@ -1370,6 +1716,11 @@ async def cleanup_due_sandboxes(
                 )
                 continue
             try:
+                claim = ExecutionClaim.from_dict(run.execution_claim)
+                if claim is not None and claim.is_job:
+                    await record_job_cleanup(session_factory, run, pending=False)
+                    cleaned += 1
+                    continue
                 await session.execute(
                     update(AutomationRun)
                     .where(AutomationRun.id == run_id)
@@ -1427,6 +1778,13 @@ async def watchdog_loop(
                 logger.info("Pruned %d expired integration event(s)", pruned)
         except Exception:
             logger.exception("Error pruning integration events")
+
+        try:
+            pruned_outputs = await prune_job_outputs(session_factory)
+            if pruned_outputs:
+                logger.info("Expired %d job output artifact(s)", pruned_outputs)
+        except Exception:
+            logger.exception("Error expiring job output artifacts")
 
         if not settings.is_local_mode:
             try:

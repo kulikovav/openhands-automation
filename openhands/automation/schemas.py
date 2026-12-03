@@ -1669,6 +1669,9 @@ class AutomationRunResponse(BaseModel):
     # deployment default.
     target_id: str | None = None
     target_name: str | None = None
+    # The execution route this run selected. Null on historical rows and on
+    # conversation runs; 'job' marks a run dispatched to its target's job API.
+    execution_mode: Literal["job"] | None = None
     cost: float | None = None
     timeout_at: UtcDatetime | None
     sandbox_id: str | None
@@ -1691,6 +1694,24 @@ class AutomationRunListResponse(BaseModel):
     # Lifetime run counts by status, unaffected by pagination. Sparse: only
     # statuses with at least one run appear, so a missing key means zero.
     status_counts: dict[RunStatus, int] = Field(default_factory=dict)
+
+
+JobLogState = Literal["pending", "available", "unavailable", "expired"]
+
+
+class AutomationRunLogsResponse(BaseModel):
+    """A job run's bounded stdout and stderr, read after its sandbox is gone.
+
+    ``state`` distinguishes a run still executing (pending), a stored artifact
+    (available), a terminal job that produced none (unavailable), and an
+    artifact past its retention limit (expired).
+    """
+
+    stdout: str | None = None
+    stderr: str | None = None
+    stdout_truncated: bool = False
+    stderr_truncated: bool = False
+    state: JobLogState
 
 
 class ChangeRunAsRequest(BaseModel):

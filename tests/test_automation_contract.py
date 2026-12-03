@@ -120,8 +120,8 @@ ANSIBLE_SHAPES = {
   ansible.builtin.assert:
     that:
       - verify_automation_targets.entry_keys | default([]) ==
-        ['agent_profile_id', 'api_key', 'capability', 'id', 'kinds', 'name',
-        'origin', 'policy_id', 'url']
+        ['agent_profile_id', 'api_key', 'capability', 'id', 'job_api_key',
+        'job_automation_ids', 'kinds', 'name', 'origin', 'policy_id', 'url']
       - >-
         ['script', 'custom_tarball']
         | intersect(agent_canvas_automation_target_kinds) | length == 0
@@ -334,7 +334,7 @@ def test_an_sdk_config_path_name_that_drifts_is_refused(tmp_path):
 
 def test_an_ansible_target_key_the_contract_does_not_name_is_refused(tmp_path):
     """An added target-entry key in the g1 registry is reported."""
-    root = _ansible_root(tmp_path)
+    root = _ansible_root(tmp_path, real=False)
     _replace(
         root / ANSIBLE_GROUP_VARS,
         "  policy_id:",
@@ -348,7 +348,7 @@ def test_an_ansible_target_key_the_contract_does_not_name_is_refused(tmp_path):
 
 def test_an_ansible_required_target_key_that_is_dropped_is_refused(tmp_path):
     """A removed required target-entry key in the g1 registry is reported."""
-    root = _ansible_root(tmp_path)
+    root = _ansible_root(tmp_path, real=False)
     _replace(
         root / ANSIBLE_GROUP_VARS,
         '  api_key: "{{ vault_agent_canvas_api_key }}"\n',
@@ -362,7 +362,7 @@ def test_an_ansible_required_target_key_that_is_dropped_is_refused(tmp_path):
 
 def test_an_ansible_verify_target_key_list_that_drifts_is_refused(tmp_path):
     """An added key in verify.yml's expected entry list is reported."""
-    root = _ansible_root(tmp_path)
+    root = _ansible_root(tmp_path, real=False)
     _replace(
         root / ANSIBLE_VERIFY,
         "'origin', 'policy_id', 'url']",

@@ -520,6 +520,38 @@ path gained is the catalog contract the presets already had:
 `CreateAutomationRequest` has no `repos`, so a bundle cannot ask the service to
 clone; it fetches what it needs itself.
 
+## Governed Entrypoint Jobs
+
+A target entry can opt an automation into job mode with `job_automation_ids`
+(a list of automation UUIDs) and a `job_api_key`. The key is required and must
+differ from `api_key` whenever it is set: the job API's
+`X-Automation-Job-Key` is a separate credential, and the service never falls
+back to the Agent Server session key. An empty id list is the drain state; it
+may keep `job_api_key` so in-flight job claims still cancel and clean up.
+
+Eligibility is one rule (`targets.job_eligibility`): an opted-in automation must
+be a `script` from a stored upload. An opted-in run that fails the rule fails
+with `job_mode_unsupported` instead of falling back to the conversation route.
+The target must also advertise `governed_automation_job_v1` on `/server_info`;
+a missing capability fails closed with `job_capability_unavailable`.
+
+Dispatch writes `execution_mode = 'job'` and a claim tagged `mode: "job"` with
+`job_id` (the run id) and the deadline, then calls
+`PUT /api/automation-jobs/{run_id}` with `{bundle, timeout_seconds}`. The
+bundle carries the governed run/KV env; the persisted claim never does. A
+transport-ambiguous PUT leaves the claim for `GET` reconciliation and is never
+replayed. `DELETE` is both early cancellation and terminal cleanup, and it
+tombstones the run id so an in-flight PUT cannot start a job after a cancel.
+
+The watchdog reconciles a job claim by its target record, not by a
+conversation. Terminal states stay distinct: zero exit completes; a nonzero
+exit, preparation failure, timeout, target cancellation and an unavailable
+result each record their own code. The bounded stdout/stderr artifact is stored
+in `automation_runs.execution_output`, separate from `status_detail`, and read
+by `GET /api/automation/v1/runs/{run_id}/logs` under the same visibility rule
+as run history. `AUTOMATION_JOB_OUTPUT_MAX_CHARS` bounds each stream (default
+1 MiB) and `AUTOMATION_JOB_OUTPUT_RETENTION_DAYS` expires it (default 30 days).
+
 ## Git Sync
 
 Deployments can mirror automations to a git repo for visibility, versioning,

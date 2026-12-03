@@ -7,7 +7,7 @@ import re
 import unicodedata
 import uuid
 from collections.abc import Coroutine
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any, Literal
 from urllib.parse import quote
 
@@ -34,7 +34,9 @@ from openhands.automation.auth import (
 )
 from openhands.automation.backends import get_backend
 from openhands.automation.backends.governed import (
+    ExecutionClaim,
     TranscriptOutcome,
+    cancel_governed_job,
     transcript_status_detail,
 )
 from openhands.automation.config import get_config
@@ -93,6 +95,7 @@ from openhands.automation.schemas import (
     AutomationListResponse,
     AutomationResponse,
     AutomationRunListResponse,
+    AutomationRunLogsResponse,
     AutomationRunResponse,
     AutomationTagCount,
     AutomationTagsResponse,
@@ -168,6 +171,7 @@ from openhands.automation.utils.templates import (
     TEMPLATE_EXISTS_RESPONSE,
     find_existing_template_automation,
 )
+from openhands.automation.utils.time import ensure_utc
 from openhands.automation.utils.timeout import default_automation_timeout
 from openhands.automation.utils.unhealthy import maybe_disable_unhealthy_automation
 from openhands.automation.utils.visibility import visible_to
@@ -1041,6 +1045,7 @@ async def update_automation(
             plugin_spec=update_data.get("plugin_spec", auto.plugin_spec),
             preset_metadata=auto.preset_metadata,
             tarball_path=update_data.get("tarball_path", auto.tarball_path),
+            automation_id=auto.id,
         )
     # Same ownership check as create. Only a new value is checked: resending the
     # stored path cannot grant anything the row does not already have, and that
@@ -2262,7 +2267,6 @@ async def cancel_run(
         )
 
     now = utcnow()
-    governed_cancel = bool(run.execution_claim)
     stmt = (
         update(AutomationRun)
         .where(
@@ -2287,6 +2291,10 @@ async def cancel_run(
         )
 
     await session.refresh(run)
+    claim = ExecutionClaim.from_dict(run.execution_claim)
+    if claim is not None and claim.is_job:
+        run.sandbox_cleanup_due_at = now
+        await session.commit()
     logger.info("Run %s cancelled by user", run_id)
     await capture_automation_event(
         "automation_run_cancelled",
@@ -2304,7 +2312,15 @@ async def cancel_run(
     # -- but the subject is released with it, or the next event would pick this
     # run and pay a lookup for a sandbox we just deleted. The key stays on the
     # row as the record of what this run was about.
-    if governed_cancel:
+    if claim is not None and claim.is_job:
+        # A job cancels with one DELETE by run id, which also tombstones a
+        # start still in flight so it cannot launch after the cancel.
+        done = await cancel_governed_job(get_http_client(request), run)
+        if done:
+            run.sandbox_cleanup_due_at = None
+            await session.commit()
+        await session.refresh(run)
+    elif claim is not None:
         # A governed run cancels as an interrupt and a release, never by
         # stopping a bash command. The release honors retain_transcript:
         # a retained transcript survives cancellation.
@@ -2358,6 +2374,82 @@ async def cancel_run(
         await get_backend(run).stop_command(run.bash_command_id)
 
     return AutomationRunResponse.model_validate(run)
+
+
+@router.get("/runs/{run_id}/logs")
+async def get_run_logs(
+    run_id: uuid.UUID,
+    user: AuthenticatedUser = Depends(_require_view_automations),
+    session: AsyncSession = Depends(get_session, scope="function"),
+) -> AutomationRunLogsResponse:
+    """Read a job run's bounded stdout and stderr by run id.
+
+    The same visibility rule as run history applies: the run's automation must
+    be visible to the caller and not deleted. Conversation runs have no job
+    logs, so they report ``unavailable`` and keep their transcript link.
+    Log content never appears in a run summary or a structured log.
+    """
+    run = await _get_visible_run(session, run_id, user)
+    claim = ExecutionClaim.from_dict(run.execution_claim)
+    is_job = run.execution_mode == "job" or (claim is not None and claim.is_job)
+    if not is_job:
+        return AutomationRunLogsResponse(state="unavailable")
+    if run.status in (AutomationRunStatus.PENDING, AutomationRunStatus.RUNNING):
+        # A job still executing has not stored its terminal artifact yet.
+        if not run.execution_output:
+            return AutomationRunLogsResponse(state="pending")
+
+    output = run.execution_output or {}
+    state = output.get("state")
+    if state == "expired":
+        return AutomationRunLogsResponse(state="expired")
+    stored_at = output.get("stored_at")
+    if stored_at:
+        try:
+            stored = ensure_utc(datetime.fromisoformat(str(stored_at)))
+        except ValueError:
+            stored = None
+        retention_days = get_config().sandbox.job_output_retention_days
+        if (
+            stored is not None
+            and retention_days > 0
+            and utcnow() - stored >= timedelta(days=retention_days)
+        ):
+            return AutomationRunLogsResponse(state="expired")
+    if state != "available":
+        return AutomationRunLogsResponse(state="unavailable")
+    return AutomationRunLogsResponse(
+        stdout=output.get("stdout"),
+        stderr=output.get("stderr"),
+        stdout_truncated=bool(output.get("stdout_truncated")),
+        stderr_truncated=bool(output.get("stderr_truncated")),
+        state="available",
+    )
+
+
+async def _get_visible_run(
+    session: AsyncSession,
+    run_id: uuid.UUID,
+    user: AuthenticatedUser,
+) -> AutomationRun:
+    """A run whose automation the caller may see, or a 404.
+
+    Mirrors the automation read rules: same organization, not deleted, and
+    ``visible_to`` (so another member's private automation hides its runs too).
+    """
+    result = await session.execute(
+        select(AutomationRun)
+        .join(Automation, AutomationRun.automation_id == Automation.id)
+        .where(
+            AutomationRun.id == run_id,
+            visible_to(user),
+            Automation.deleted_at.is_(None),
+        )
+    )
+    run = result.scalars().first()
+    if run is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Run not found")
+    return run
 
 
 # --- Helpers ---

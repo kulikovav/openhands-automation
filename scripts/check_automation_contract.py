@@ -240,19 +240,19 @@ def _check_ansible(root: Path, contract: dict) -> list[str]:
         errors.append(f"missing {group_vars}")
     else:
         text = _read(group_vars)
-        block = re.search(
-            r"^agent_canvas_automation_target_g1:\n((?:  .*\n)+)", text, re.MULTILINE
+        blocks = re.findall(
+            r"^agent_canvas_automation_target_(\w+):\n((?:  .*\n)+)", text, re.MULTILINE
         )
-        if block is None:
-            errors.append("group_vars has no g1 target entry")
-        else:
-            keys = set(re.findall(r"^  ([a-z_]+):", block.group(1), re.MULTILINE))
+        if not blocks:
+            errors.append("group_vars has no governed target entry")
+        for name, block in blocks:
+            keys = set(re.findall(r"^  ([a-z_]+):", block, re.MULTILINE))
             errors.extend(
-                f"g1 carries unknown target key {key!r}"
+                f"{name} carries unknown target key {key!r}"
                 for key in sorted(keys - set(contract["target_entry_keys"]))
             )
             errors.extend(
-                f"g1 is missing required target key {key!r}"
+                f"{name} is missing required target key {key!r}"
                 for key in contract["required_target_entry_keys"]
                 if key not in keys
             )
@@ -263,9 +263,12 @@ def _check_ansible(root: Path, contract: dict) -> list[str]:
     else:
         text = _read(verify)
         keys_match = re.search(r"entry_keys \| default\(\[\]\) ==\s*\[([^\]]*)\]", text)
-        if keys_match is None:
+        registry_keys_checked = (
+            "(agent_canvas_automation_targets[0].keys() | sort)" in text
+        )
+        if keys_match is None and not registry_keys_checked:
             errors.append("verify.yml has no target-entry key list")
-        else:
+        elif keys_match is not None:
             expected = sorted(re.findall(r"'([a-z_]+)'", keys_match.group(1)))
             if expected != sorted(contract["target_entry_keys"]):
                 errors.append(

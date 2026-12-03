@@ -438,8 +438,19 @@ class AutomationRun(Base):
     # The governed-run execution claim, written with one conditional UPDATE
     # before the conversation start: {target_id, target_url, conversation_id,
     # claimed_at}. A run with a claim is never requeued and never mints a new
-    # conversation id; a restart reuses the claim.
+    # conversation id; a restart reuses the claim. A job-mode claim carries
+    # ``mode: "job"`` and a ``job_id`` (the run id) instead.
     execution_claim: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+
+    # The execution route this run selected. NULL on historical rows, which
+    # all used the conversation route; 'job' marks a run dispatched to its
+    # target's run-scoped job API.
+    execution_mode: Mapped[str | None] = mapped_column(String(16), nullable=True)
+
+    # A job's bounded stdout/stderr and terminal state, kept apart from
+    # status_detail so run summaries never carry log content. NULL on
+    # conversation runs and on jobs that produced no output.
+    execution_output: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
     # Accumulated LLM cost in USD (set by completion callback).
     # NULL means "unknown" — e.g. runs that predate cost tracking, or that were

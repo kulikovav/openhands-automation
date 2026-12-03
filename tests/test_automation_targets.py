@@ -256,6 +256,102 @@ def test_missing_required_key_is_rejected():
         parse_targets(json.dumps([{"id": "x", "name": "x"}]))
 
 
+def test_job_mode_entry_keeps_its_separate_key_and_ids():
+    automation_id = str(uuid.uuid4())
+    target = parse_targets(
+        json.dumps(
+            [
+                {
+                    **TARGET_ENTRY,
+                    "job_api_key": "sk-job-secret",
+                    "job_automation_ids": [automation_id, automation_id.upper()],
+                }
+            ]
+        )
+    )[TARGET_ID]
+    assert target.job_api_key == "sk-job-secret"
+    assert target.job_automation_ids == frozenset({automation_id})
+    assert target.is_job_automation(automation_id)
+
+
+def test_job_mode_requires_a_key_for_a_non_empty_opt_in():
+    with pytest.raises(TargetConfigError, match="job_api_key is required"):
+        parse_targets(
+            json.dumps(
+                [
+                    {
+                        **TARGET_ENTRY,
+                        "job_automation_ids": [str(uuid.uuid4())],
+                    }
+                ]
+            )
+        )
+
+
+def test_job_mode_never_reuses_the_session_key():
+    with pytest.raises(TargetConfigError, match="must differ from api_key"):
+        parse_targets(
+            json.dumps(
+                [
+                    {
+                        **TARGET_ENTRY,
+                        "job_api_key": TARGET_SECRET,
+                        "job_automation_ids": [str(uuid.uuid4())],
+                    }
+                ]
+            )
+        )
+
+
+def test_drain_keeps_the_job_key_with_no_opted_in_ids():
+    target = parse_targets(
+        json.dumps(
+            [{**TARGET_ENTRY, "job_api_key": "sk-job-secret", "job_automation_ids": []}]
+        )
+    )[TARGET_ID]
+    assert target.job_automation_ids == frozenset()
+    assert target.job_api_key == "sk-job-secret"
+
+
+def test_an_unrendered_empty_job_key_is_absent():
+    """The deployment always renders job_api_key, defaulting to an empty string."""
+    target = parse_targets(
+        json.dumps([{**TARGET_ENTRY, "job_api_key": "", "job_automation_ids": []}])
+    )[TARGET_ID]
+    assert target.job_api_key is None
+    assert target.job_automation_ids == frozenset()
+
+
+def test_an_empty_job_key_is_refused_when_ids_are_opted_in():
+    with pytest.raises(TargetConfigError, match="job_api_key is required"):
+        parse_targets(
+            json.dumps(
+                [
+                    {
+                        **TARGET_ENTRY,
+                        "job_api_key": "",
+                        "job_automation_ids": [str(uuid.uuid4())],
+                    }
+                ]
+            )
+        )
+
+
+def test_job_automation_ids_must_be_uuids():
+    with pytest.raises(TargetConfigError, match="must be UUIDs"):
+        parse_targets(
+            json.dumps(
+                [
+                    {
+                        **TARGET_ENTRY,
+                        "job_api_key": "sk-job-secret",
+                        "job_automation_ids": ["not-a-uuid"],
+                    }
+                ]
+            )
+        )
+
+
 # --- Capabilities ---
 
 

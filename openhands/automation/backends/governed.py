@@ -29,7 +29,7 @@ from collections.abc import Collection, Mapping
 from dataclasses import dataclass, replace as dataclasses_replace
 from datetime import datetime, timedelta
 from enum import StrEnum
-from typing import Any, Final, Protocol
+from typing import Any, Final, Protocol, cast
 from urllib.parse import quote
 
 import httpx
@@ -41,6 +41,13 @@ from openhands.automation.backends.base import (
     ConversationStart,
     ExecutionBackend,
     ExecutionContext,
+)
+from openhands.automation.backends.job import (
+    JobObservation,
+    JobState,
+    delete_job,
+    get_job,
+    put_job,
 )
 from openhands.automation.config import get_config
 from openhands.automation.exceptions import TarballNotFoundError
@@ -56,11 +63,14 @@ from openhands.automation.plugin_specs import (
 from openhands.automation.preset_router import with_current_preset_runner
 from openhands.automation.targets import (
     BUNDLE_KINDS,
+    CODE_JOB_MODE_UNSUPPORTED,
     CODE_TARGET_KIND_UNSUPPORTED,
     CODE_TARGET_UNAVAILABLE,
+    JOB_CAPABILITY,
     AutomationKind,
     AutomationTarget,
     classify_automation,
+    job_eligibility,
     plugin_preset_sources,
     resolve_target,
     target_kind_error,
@@ -99,6 +109,11 @@ GOVERNED_RUN_NAMESPACE: Final[uuid.UUID] = uuid.UUID(
 CLAIM_KEYS: Final[frozenset[str]] = frozenset(
     {"target_id", "target_url", "conversation_id", "claimed_at"}
 )
+JOB_CLAIM_KEYS: Final[frozenset[str]] = frozenset(
+    {"target_id", "target_url", "job_id", "claimed_at"}
+)
+CLAIM_MODE_CONVERSATION: Final[str] = "conversation"
+CLAIM_MODE_JOB: Final[str] = "job"
 
 # A governed start provisions a sandbox before the conversation record exists.
 # A start whose response was lost (or that outlived the client timeout) is
@@ -186,6 +201,11 @@ def governed_conversation_id_for(run_id: uuid.UUID | str) -> str:
     return str(uuid.uuid5(GOVERNED_RUN_NAMESPACE, str(run_id)))
 
 
+def governed_job_id_for(run_id: uuid.UUID | str) -> str:
+    """The job id a governed job addresses: the automation run id itself."""
+    return str(run_id)
+
+
 def _preclone_repositories(
     repos: list[Any] | None, secret_names: Collection[str]
 ) -> list[dict[str, Any]]:
@@ -217,12 +237,18 @@ def _preclone_repositories(
 
 @dataclass(frozen=True)
 class ExecutionClaim:
-    """The durable record of a governed run's intended conversation."""
+    """The durable record of a governed run's intended execution.
+
+    A conversation claim names the one conversation the run may ever use. A job
+    claim (``mode == "job"``) names the run id the target's job API addresses;
+    it intentionally has no conversation id, because a job starts no
+    conversation of its own.
+    """
 
     target_id: str
     target_url: str
-    conversation_id: str
     claimed_at: str
+    conversation_id: str | None = None
     # The bash command id the confirmed start answered for the bundle
     # entrypoint, when the target reported one. The reconciler scopes its
     # exit-code read to this id.
@@ -234,12 +260,33 @@ class ExecutionClaim:
     # predates the report and the run keeps finishing on its conversation
     # state alone.
     entrypoint_expected: bool = False
+    mode: str = CLAIM_MODE_CONVERSATION
+    job_id: str | None = None
+    job_cleanup_pending: bool = False
+    job_cleanup_error: str | None = None
+
+    @property
+    def is_job(self) -> bool:
+        return self.mode == CLAIM_MODE_JOB
 
     def to_dict(self) -> dict[str, str]:
-        claim: dict[str, str] = {
+        if self.is_job:
+            claim: dict[str, str] = {
+                "mode": CLAIM_MODE_JOB,
+                "target_id": self.target_id,
+                "target_url": self.target_url,
+                "job_id": str(self.job_id),
+                "claimed_at": self.claimed_at,
+            }
+            if self.job_cleanup_pending:
+                claim["job_cleanup_pending"] = "true"
+            if self.job_cleanup_error is not None:
+                claim["job_cleanup_error"] = self.job_cleanup_error
+            return claim
+        claim = {
             "target_id": self.target_id,
             "target_url": self.target_url,
-            "conversation_id": self.conversation_id,
+            "conversation_id": str(self.conversation_id),
             "claimed_at": self.claimed_at,
         }
         if self.entrypoint_command_id is not None:
@@ -250,7 +297,25 @@ class ExecutionClaim:
 
     @classmethod
     def from_dict(cls, value: dict[str, Any] | None) -> ExecutionClaim | None:
-        if not isinstance(value, dict) or not CLAIM_KEYS <= set(value):
+        if not isinstance(value, dict):
+            return None
+        if value.get("mode") == CLAIM_MODE_JOB:
+            if not JOB_CLAIM_KEYS <= set(value):
+                return None
+            return cls(
+                target_id=str(value["target_id"]),
+                target_url=str(value["target_url"]),
+                claimed_at=str(value["claimed_at"]),
+                mode=CLAIM_MODE_JOB,
+                job_id=str(value["job_id"]),
+                job_cleanup_pending=value.get("job_cleanup_pending") == "true",
+                job_cleanup_error=(
+                    str(value["job_cleanup_error"])
+                    if value.get("job_cleanup_error") is not None
+                    else None
+                ),
+            )
+        if not CLAIM_KEYS <= set(value):
             return None
         return cls(
             target_id=str(value["target_id"]),
@@ -272,25 +337,33 @@ async def claim_execution(
     target: AutomationTarget,
     *,
     entrypoint_expected: bool = False,
+    mode: str = CLAIM_MODE_CONVERSATION,
 ) -> ExecutionClaim | None:
     """Write the run's execution claim with one conditional UPDATE.
 
     The claim is committed before any start call. A second caller (a restart,
     a duplicate dispatch) gets the recorded claim back and reuses its
-    conversation id; it never mints a new one. Returns None only when the run
-    is no longer RUNNING and has no claim.
+    identity for conversations. Only the caller that writes a job claim can
+    send its PUT.
 
     ``entrypoint_expected`` is recorded before the start so the claim's view
     of the start survives a crash: a bundle start whose command id never
-    arrives fails at reconciliation instead of completing unverified.
+    arrives fails at reconciliation instead of completing unverified. A job
+    claim records the run id instead of a conversation id.
     """
+    is_job = mode == CLAIM_MODE_JOB
     claim = ExecutionClaim(
         target_id=target.id,
         target_url=target.url,
-        conversation_id=governed_conversation_id_for(run.id),
+        conversation_id=(None if is_job else governed_conversation_id_for(run.id)),
         claimed_at=utcnow().isoformat(),
-        entrypoint_expected=entrypoint_expected,
+        entrypoint_expected=entrypoint_expected if not is_job else False,
+        mode=CLAIM_MODE_JOB if is_job else CLAIM_MODE_CONVERSATION,
+        job_id=str(run.id) if is_job else None,
     )
+    values: dict[str, Any] = {"execution_claim": claim.to_dict()}
+    if is_job:
+        values["execution_mode"] = CLAIM_MODE_JOB
     async with session_factory() as session:
         result = await session.execute(
             update(AutomationRun)
@@ -299,12 +372,17 @@ async def claim_execution(
                 AutomationRun.status == AutomationRunStatus.RUNNING,
                 AutomationRun.execution_claim.is_(None),
             )
-            .values(execution_claim=claim.to_dict())
+            .values(**values)
         )
         await session.commit()
         if result.rowcount:
             run.execution_claim = claim.to_dict()
+            if is_job:
+                run.execution_mode = CLAIM_MODE_JOB
             return claim
+
+    if is_job:
+        return None
 
     async with session_factory() as session:
         recorded = await session.scalar(
@@ -367,6 +445,93 @@ async def record_entrypoint_command_id(
     if result.rowcount:
         run.execution_claim = updated.to_dict()
     return bool(result.rowcount)
+
+
+async def record_execution_mode(
+    session_factory: async_sessionmaker[AsyncSession],
+    run: AutomationRun,
+    mode: str,
+) -> None:
+    """Persist the selected route before dispatch, while the run is RUNNING."""
+    async with session_factory() as session:
+        await session.execute(
+            update(AutomationRun)
+            .where(
+                AutomationRun.id == run.id,
+                AutomationRun.status == AutomationRunStatus.RUNNING,
+                AutomationRun.execution_claim.is_(None),
+            )
+            .values(execution_mode=mode)
+        )
+        await session.commit()
+    run.execution_mode = mode
+
+
+async def finish_job_run(
+    session_factory: async_sessionmaker[AsyncSession],
+    run: AutomationRun,
+    status: AutomationRunStatus,
+    *,
+    output: dict[str, Any] | None = None,
+    error_detail: str | None = None,
+    status_detail: dict[str, Any] | None = None,
+    cleanup_pending: bool = False,
+) -> bool:
+    completed_at = utcnow()
+    async with session_factory() as session:
+        result = await session.execute(
+            update(AutomationRun)
+            .where(
+                AutomationRun.id == run.id,
+                AutomationRun.status == AutomationRunStatus.RUNNING,
+            )
+            .values(
+                status=status,
+                completed_at=completed_at,
+                execution_output=output,
+                error_detail=error_detail,
+                status_detail=status_detail,
+                sandbox_cleanup_due_at=completed_at if cleanup_pending else None,
+            )
+        )
+        await session.commit()
+        if not result.rowcount:
+            return False
+    run.status = status
+    run.completed_at = completed_at
+    run.execution_output = output
+    run.error_detail = error_detail
+    run.status_detail = status_detail
+    return True
+
+
+async def record_job_cleanup(
+    session_factory: async_sessionmaker[AsyncSession],
+    run: AutomationRun,
+    *,
+    pending: bool,
+    error: str | None = None,
+) -> None:
+    """Persist the job claim's cleanup state, apart from the run result."""
+    claim = ExecutionClaim.from_dict(run.execution_claim)
+    if claim is None or not claim.is_job:
+        return
+    updated = dataclasses_replace(
+        claim,
+        job_cleanup_pending=pending,
+        job_cleanup_error=error,
+    )
+    async with session_factory() as session:
+        await session.execute(
+            update(AutomationRun)
+            .where(AutomationRun.id == run.id)
+            .values(
+                execution_claim=updated.to_dict(),
+                sandbox_cleanup_due_at=utcnow() if pending else None,
+            )
+        )
+        await session.commit()
+    run.execution_claim = updated.to_dict()
 
 
 def build_initial_task(automation: Automation, run: AutomationRun) -> str:
@@ -798,6 +963,12 @@ class GovernedConversationBackend(ExecutionBackend):
         or the script bundle the sandbox unpacks.
         """
         target = self._require_target()
+        conversation_id = claim.conversation_id
+        if conversation_id is None:
+            return StartOutcome(
+                error="The execution claim carries no conversation id",
+                code="conversation_error",
+            )
         preset = automation.preset_metadata or {}
         # The governed server mints the conversation's memory token from these
         # tags, so the skill can derive a stable key for this run.
@@ -812,7 +983,7 @@ class GovernedConversationBackend(ExecutionBackend):
             # transcript.
             tags[AUTOMATION_RUNTIME_TAG] = "1"
         payload: dict[str, Any] = {
-            "conversation_id": claim.conversation_id,
+            "conversation_id": conversation_id,
             "tags": tags,
         }
         if start.bundle is None:
@@ -867,7 +1038,7 @@ class GovernedConversationBackend(ExecutionBackend):
         if response.status_code in (200, 201):
             body = response.json() or {}
             body_id = str(body.get("id") or "")
-            if body_id.lower() == claim.conversation_id.lower():
+            if body_id.lower() == conversation_id.lower():
                 return StartOutcome(
                     confirmed=True,
                     status_code=response.status_code,
@@ -1061,6 +1232,16 @@ class GovernedConversationBackend(ExecutionBackend):
             headers=self._headers(),
         )
 
+    async def fetch_job_state(
+        self, client: httpx.AsyncClient, run_id: str
+    ) -> JobObservation | None:
+        """Read the run's job from its target. None means a transient read."""
+        return await get_job(client, self._require_target(), run_id)
+
+    async def cancel_job(self, client: httpx.AsyncClient, run_id: str) -> bool:
+        """Stop or clean the run's job. True once the target owns none live."""
+        return await delete_job(client, self._require_target(), run_id)
+
     async def delete_conversation(
         self, client: httpx.AsyncClient, conversation_id: str
     ) -> bool:
@@ -1118,7 +1299,32 @@ class GovernedConversationBackend(ExecutionBackend):
                 detail="Run has no execution claim",
             )
         async with httpx.AsyncClient(timeout=30.0) as client:
-            state = await self.fetch_conversation_state(client, claim.conversation_id)
+            if claim.is_job:
+                observation = (
+                    await self.fetch_job_state(client, claim.job_id)
+                    if claim.job_id is not None
+                    else None
+                )
+                if observation is None:
+                    return VerificationResult(outcome=VerificationOutcome.STILL_RUNNING)
+                if not observation.state.terminal:
+                    return VerificationResult(outcome=VerificationOutcome.STILL_RUNNING)
+                if observation.state is JobState.EXITED and observation.exit_code == 0:
+                    return VerificationResult(
+                        outcome=VerificationOutcome.COMPLETED, exit_code=0
+                    )
+                return VerificationResult(
+                    outcome=VerificationOutcome.FAILED,
+                    error=observation.detail
+                    or f"Job ended in state {observation.state.value!r}",
+                )
+            conversation_id = claim.conversation_id
+            if conversation_id is None:
+                return VerificationResult(
+                    outcome=VerificationOutcome.VERIFICATION_ERROR,
+                    detail="The claim has no conversation id",
+                )
+            state = await self.fetch_conversation_state(client, conversation_id)
         if state.kind == "completed":
             return VerificationResult(
                 outcome=VerificationOutcome.COMPLETED, exit_code=0
@@ -1132,7 +1338,7 @@ class GovernedConversationBackend(ExecutionBackend):
         )
 
     async def cleanup_after_verification(self, run_id: str) -> bool | None:  # noqa: ARG002
-        """Release the governed conversation, reporting whether to retry.
+        """Release the governed conversation or job, reporting whether to retry.
 
         Returns False when the release failed, so the caller keeps the
         deferred cleanup due and retries. A missing claim has nothing to
@@ -1142,12 +1348,16 @@ class GovernedConversationBackend(ExecutionBackend):
         claim = ExecutionClaim.from_dict(self._run.execution_claim)
         if claim is None:
             return None
-        retain_transcript = True
-        if "automation" not in inspect(self._run).unloaded:
-            automation = self._run.automation
-            if automation is not None:
-                retain_transcript = automation.retain_transcript
         async with httpx.AsyncClient(timeout=30.0) as client:
+            if claim.is_job:
+                if claim.job_id is None:
+                    return None
+                return await self.cancel_job(client, claim.job_id)
+            retain_transcript = True
+            if "automation" not in inspect(self._run).unloaded:
+                automation = self._run.automation
+                if automation is not None:
+                    retain_transcript = automation.retain_transcript
             outcome = await release_conversation(
                 client, self, claim, retain_transcript=retain_transcript
             )
@@ -1178,11 +1388,14 @@ async def release_conversation(
     as a retained transcript.
     """
     for attempt in range(RELEASE_ATTEMPTS):
+        conversation_id = claim.conversation_id
+        if conversation_id is None:
+            return TranscriptOutcome.RELEASE_FAILED
         try:
             if retain_transcript:
-                if await backend.release_runtime(client, claim.conversation_id):
+                if await backend.release_runtime(client, conversation_id):
                     return TranscriptOutcome.RETAINED
-            elif await backend.delete_conversation(client, claim.conversation_id):
+            elif await backend.delete_conversation(client, conversation_id):
                 return TranscriptOutcome.UNAVAILABLE
         except ConversationGoneError:
             # A 404 is final: the conversation is gone, so retrying cannot help.
@@ -1219,20 +1432,40 @@ async def cancel_governed_conversation(
     conversation. Returns None when the run has no execution claim.
     """
     claim = ExecutionClaim.from_dict(run.execution_claim)
-    if claim is None:
+    if claim is None or claim.is_job or claim.conversation_id is None:
         return None
+    conversation_id = claim.conversation_id
     backend = GovernedConversationBackend(run)
     try:
-        await backend.interrupt(client, claim.conversation_id)
+        await backend.interrupt(client, conversation_id)
     except Exception as exc:
         logger.warning(
             "Could not interrupt governed conversation %s: %s",
-            claim.conversation_id,
+            conversation_id,
             exc,
         )
     return await release_conversation(
         client, backend, claim, retain_transcript=retain_transcript
     )
+
+
+async def cancel_governed_job(
+    client: httpx.AsyncClient,
+    run: AutomationRun,
+) -> bool | None:
+    """Cancel a job run early, tombstoning the run id on the target.
+
+    A DELETE answers an in-flight PUT too: the target must not start a job that
+    was cancelled before its acknowledgement arrived. None means the run has no
+    claim; False means the target could not be reached, so the janitor retries.
+    """
+    claim = ExecutionClaim.from_dict(run.execution_claim)
+    if claim is None or not claim.is_job or claim.job_id is None:
+        return None
+    backend = GovernedConversationBackend(run)
+    if backend.target is None:
+        return False
+    return await backend.cancel_job(client, claim.job_id)
 
 
 async def _governed_plugin_sources(
@@ -1526,9 +1759,12 @@ async def _name_bundle_run_conversation(
     names the run; a failed rename is not a failed start.
     """
     title = f"{automation.name} — run {str(run.id)[:8]}"
+    conversation_id = claim.conversation_id
+    if conversation_id is None:
+        return
     try:
         response = await client.patch(
-            f"{target.url}/api/conversations/{claim.conversation_id}",
+            f"{target.url}/api/conversations/{conversation_id}",
             headers=backend._headers(),
             json={"title": title},
         )
@@ -1536,10 +1772,119 @@ async def _name_bundle_run_conversation(
     except httpx.HTTPError as exc:
         logger.warning(
             "Could not title governed conversation %s: %s",
-            claim.conversation_id,
+            conversation_id,
             exc,
             extra=log_ctx(),
         )
+
+
+async def _execute_governed_job(
+    run: AutomationRun,
+    automation: Automation,
+    kind: AutomationKind,
+    session_factory: async_sessionmaker[AsyncSession],
+    backend: ExecutionBackend,
+    client: httpx.AsyncClient,
+    target: AutomationTarget,
+    effective_timeout: int,
+    fail: FailDispatch,
+    log_ctx: RunLogContext,
+) -> None:
+    """Dispatch one opted-in script run to the target's job API.
+
+    The run id is the job id. The mode and deadline are persisted before the
+    PUT, so a lost acknowledgement is reconciled by GET with a deadline that
+    covers the job's own budget. The PUT is idempotent by run id and is never
+    replayed after an ambiguous transport error: the claim stays and the
+    watchdog reads the target. The bundle, including its KV token env, travels
+    only on the PUT; the persisted claim holds identity and cleanup state only.
+    """
+    await record_execution_mode(session_factory, run, CLAIM_MODE_JOB)
+    governed_backend = cast(GovernedConversationBackend, backend)
+    if not await governed_backend._advertises(client, JOB_CAPABILITY):
+        await _fail_dispatch(
+            fail,
+            (
+                "Target cannot run the run's job: it does not advertise "
+                f"{JOB_CAPABILITY}"
+            ),
+            phase=RunStatusPhase.DISPATCH,
+            detail_kind=RunStatusDetailKind.ENVIRONMENT_UNAVAILABLE,
+            source="agent_server",
+            operation="preflight_job",
+            code="job_capability_unavailable",
+        )
+        return
+
+    start = await _governed_conversation_start(
+        automation,
+        run,
+        kind,
+        session_factory,
+        governed_backend,
+        client,
+        fail,
+        log_ctx,
+    )
+    if start is None or start.bundle is None:
+        return
+
+    deadline = utcnow() + timedelta(
+        seconds=effective_timeout + get_config().sandbox.run_timeout_margin
+    )
+    if not await update_run_timeout_at(session_factory, run.id, deadline):
+        logger.info("Run left RUNNING before its job claim", extra=log_ctx())
+        return
+    run.timeout_at = deadline
+
+    claim = await claim_execution(
+        session_factory,
+        run,
+        target,
+        mode=CLAIM_MODE_JOB,
+    )
+    if claim is None or claim.job_id is None:
+        logger.info("Run no longer eligible to claim for job dispatch", extra=log_ctx())
+        return
+
+    outcome = await put_job(
+        client,
+        target,
+        claim.job_id,
+        bundle=start.bundle,
+        timeout_seconds=effective_timeout,
+    )
+    if outcome.confirmed:
+        logger.info(
+            "Governed job %s staged on target %s",
+            claim.job_id,
+            target.id,
+            extra=log_ctx(),
+        )
+        return
+    if outcome.ambiguous:
+        # The PUT may have reached the target. The claim stands and GET
+        # reconciles by run id; nothing sends a second PUT.
+        logger.warning(
+            "Ambiguous job start acknowledgement (%s); leaving claim %s",
+            outcome.error,
+            claim.job_id,
+            extra=log_ctx(),
+        )
+        return
+    await fail(
+        outcome.error or "Failed to start the governed job",
+        status_detail=make_run_status_detail(
+            phase=RunStatusPhase.DISPATCH,
+            kind=RunStatusDetailKind.UNKNOWN,
+            detail=outcome.error or "Failed to start the governed job",
+            transient=False,
+            source="agent_server",
+            operation="start_job",
+            code="job_start_refused",
+            status_code=outcome.status_code,
+        ),
+    )
 
 
 async def _execute_governed_run(
@@ -1575,6 +1920,15 @@ async def _execute_governed_run(
         )
         return
 
+    existing_claim = ExecutionClaim.from_dict(run.execution_claim)
+    if existing_claim is not None and existing_claim.is_job:
+        # The job claim owns the run's identity: a duplicate dispatch must not
+        # prepare or re-PUT it. GET reconciles an ambiguous start.
+        logger.info(
+            "Governed job %s already claimed", existing_claim.job_id, extra=log_ctx()
+        )
+        return
+
     if run.conversation_id == governed_conversation_id_for(run.id):
         # A confirmed start already happened; a duplicate dispatch must not
         # prepare or resend anything.
@@ -1603,6 +1957,41 @@ async def _execute_governed_run(
             source="automation_service",
             operation="validate_target",
             code=CODE_TARGET_KIND_UNSUPPORTED,
+        )
+        return
+
+    eligibility = job_eligibility(
+        target,
+        automation_id=automation.id,
+        kind=kind,
+        tarball_path=automation.tarball_path,
+    )
+    if eligibility.unavailable:
+        # An explicit opt-in that cannot run as a job is a configuration error,
+        # not a prompt to fall back to the conversation route.
+        await record_execution_mode(session_factory, run, CLAIM_MODE_JOB)
+        await _fail_dispatch(
+            fail,
+            eligibility.reason or "This automation cannot run in job mode",
+            phase=RunStatusPhase.DISPATCH,
+            detail_kind=RunStatusDetailKind.UNKNOWN,
+            source="automation_service",
+            operation="validate_job_mode",
+            code=CODE_JOB_MODE_UNSUPPORTED,
+        )
+        return
+    if eligibility.eligible:
+        await _execute_governed_job(
+            run,
+            automation,
+            kind,
+            session_factory,
+            backend,
+            client,
+            target,
+            effective_timeout,
+            fail,
+            log_ctx,
         )
         return
 
@@ -1646,13 +2035,25 @@ async def _execute_governed_run(
             "Run left RUNNING before its claim; nothing to start", extra=log_ctx()
         )
         return
+    conversation_id = claim.conversation_id
+    if conversation_id is None:
+        await _fail_dispatch(
+            fail,
+            "The execution claim carries no conversation id",
+            phase=RunStatusPhase.DISPATCH,
+            detail_kind=RunStatusDetailKind.UNKNOWN,
+            source="automation_service",
+            operation="claim_execution",
+            code="conversation_error",
+        )
+        return
 
     outcome = await backend.start_conversation(
         client, automation, run, claim, start, prepared
     )
     if outcome.confirmed:
         # The response named the exact claimed UUID: only now is it recorded.
-        await record_started_conversation(session_factory, run, claim.conversation_id)
+        await record_started_conversation(session_factory, run, conversation_id)
         if outcome.entrypoint_command_id is not None:
             await record_entrypoint_command_id(
                 session_factory, run, outcome.entrypoint_command_id
