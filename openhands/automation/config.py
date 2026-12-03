@@ -624,7 +624,8 @@ class ServiceSettings(BaseSettings):
         AUTOMATION_TARGETS: JSON array of execution targets (governed Agent
             Servers). Each entry allows exactly: id, name, url, api_key, origin
             (defaults to the URL origin), capability, policy_id,
-            agent_profile_id, kinds, job_api_key, job_automation_ids. Unknown
+            agent_profile_id, kinds, job_api_key, job_automation_ids,
+            job_bundle_default. Unknown
             keys fail startup. Unset or empty means no targets and legacy
             behavior.
 
