@@ -61,6 +61,11 @@ class _Target:
         if request.url.path == "/api/conversations" and request.method == "POST":
             return httpx.Response(201, json={"id": str(self.conversation_id)})
         if (
+            request.url.path == f"/api/conversations/{self.conversation_id}/events"
+            and request.method == "POST"
+        ):
+            return httpx.Response(200)
+        if (
             request.url.path
             == f"/api/conversations/{self.conversation_id}/agent_final_response"
         ):
@@ -196,6 +201,25 @@ async def test_a_user_credential_cannot_start_a_conversation(client, target):
     # Assert
     assert response.status_code == 401
     assert target.posts() == []
+
+
+async def test_a_later_run_sends_a_turn_to_its_conversation(
+    client, target, run_with_token
+):
+    response = await client.post(
+        f"{CONVERSATIONS_URL}/{target.conversation_id}/send",
+        headers=run_with_token[2],
+        json={"prompt": "Review the revised change"},
+    )
+
+    assert response.status_code == 200
+    [request] = [request for request in target.requests if request.method == "POST"]
+    assert request.url.path == f"/api/conversations/{target.conversation_id}/events"
+    assert json.loads(request.content) == {
+        "role": "user",
+        "content": [{"type": "text", "text": "Review the revised change"}],
+        "run": True,
+    }
 
 
 async def test_another_automations_conversation_is_not_found(

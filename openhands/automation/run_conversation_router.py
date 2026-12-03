@@ -346,5 +346,5 @@ async def send_turn(
     """Send a new turn to an existing conversation."""
     await _conversation(scope, client, conversation_id)
     return await _post_turn(
-        scope, client, conversation_id, prompt=body.prompt, path="send_message"
+        scope, client, conversation_id, prompt=body.prompt, path="events"
     )
