@@ -1630,21 +1630,17 @@ async def prune_job_outputs(session_factory: async_sessionmaker[AsyncSession]) -
     cutoff = utcnow() - timedelta(days=days)
     async with session_factory() as session:
         set_audit_actor(session, SYSTEM_ACTOR)
-        due_ids = list(
-            (
-                await session.execute(
-                    select(AutomationRun.id)
-                    .where(
-                        AutomationRun.execution_output.isnot(None),
-                        AutomationRun.completed_at.isnot(None),
-                        AutomationRun.completed_at < cutoff,
-                    )
-                    .limit(JOB_OUTPUT_PRUNE_BATCH_SIZE)
-                )
+        due = await session.scalars(
+            select(AutomationRun.id)
+            .where(
+                AutomationRun.execution_mode == "job",
+                AutomationRun.execution_output["state"].as_string() != "expired",
+                AutomationRun.completed_at < cutoff,
             )
-            .scalars()
-            .all()
+            .order_by(AutomationRun.completed_at, AutomationRun.id)
+            .limit(JOB_OUTPUT_PRUNE_BATCH_SIZE)
         )
+        due_ids = due.all()
         if not due_ids:
             return 0
         await session.execute(

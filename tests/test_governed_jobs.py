@@ -10,6 +10,7 @@ from unittest.mock import MagicMock
 import httpx
 import pytest
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker
 from sqlalchemy.orm import selectinload
 
 from openhands.automation.backends.governed import (
@@ -32,7 +33,7 @@ from openhands.automation.schemas import AutomationRunResponse
 from openhands.automation.targets import JOB_CAPABILITY, resolve_target
 from openhands.automation.utils.tarball_validation import build_internal_url
 from openhands.automation.utils.time import utcnow
-from openhands.automation.watchdog import reconcile_governed_runs
+from openhands.automation.watchdog import prune_job_outputs, reconcile_governed_runs
 
 
 TEST_USER_ID = uuid.UUID("12345678-1234-5678-1234-567812345678")
@@ -558,6 +559,49 @@ class TestJobReconcile:
 
 
 class TestJobCancelAndLogs:
+    async def test_retention_sweep_advances_past_expired_outputs(
+        self, dual_db_engine, monkeypatch
+    ):
+        async_session_factory = async_sessionmaker(
+            dual_db_engine, expire_on_commit=False
+        )
+        monkeypatch.setenv("AUTOMATION_JOB_OUTPUT_RETENTION_DAYS", "1")
+        monkeypatch.setattr(
+            "openhands.automation.watchdog.JOB_OUTPUT_PRUNE_BATCH_SIZE", 1
+        )
+        expired = await make_script_run(
+            async_session_factory, tarball_path=build_internal_url(uuid.uuid4())
+        )
+        due = await make_script_run(
+            async_session_factory, tarball_path=build_internal_url(uuid.uuid4())
+        )
+        legacy = await make_script_run(
+            async_session_factory, tarball_path=build_internal_url(uuid.uuid4())
+        )
+        now = utcnow()
+        async with async_session_factory() as session:
+            for run in (expired, due, legacy):
+                stored = await session.get(AutomationRun, run.id)
+                stored.status = AutomationRunStatus.COMPLETED
+                stored.completed_at = now - timedelta(days=2)
+                if run.id == expired.id:
+                    stored.completed_at = now - timedelta(days=3)
+                    stored.execution_mode = "job"
+                    stored.execution_output = {"state": "expired"}
+                if run.id == due.id:
+                    stored.execution_mode = "job"
+                    stored.execution_output = {"state": "available", "stdout": "old"}
+            await session.commit()
+
+        assert await prune_job_outputs(async_session_factory) == 1
+        assert (await reload_run(async_session_factory, due.id)).execution_output == {
+            "state": "expired"
+        }
+        assert (
+            await reload_run(async_session_factory, legacy.id)
+        ).execution_output is None
+        assert await prune_job_outputs(async_session_factory) == 0
+
     async def test_cancel_deletes_the_job_by_run_id(
         self, async_session_factory, tarball_store, monkeypatch
     ):
