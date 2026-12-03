@@ -64,9 +64,7 @@ class _Target:
             request.url.path
             == f"/api/conversations/{self.conversation_id}/agent_final_response"
         ):
-            return httpx.Response(
-                200, json={"response": "## Review\nLooks good."}
-            )
+            return httpx.Response(200, json={"response": "## Review\nLooks good."})
         if request.url.path == f"/api/conversations/{self.conversation_id}":
             return httpx.Response(
                 200,
@@ -181,6 +179,8 @@ async def test_a_run_starts_its_conversation_with_its_profile_and_prompt(
         {"type": "text", "text": "Review PR #286"}
     ]
     assert payload["initial_message"]["run"] is True
+    [request] = [request for request in target.requests if request.method == "POST"]
+    assert request.extensions["timeout"]["read"] == 60.0
 
 
 async def test_a_user_credential_cannot_start_a_conversation(client, target):

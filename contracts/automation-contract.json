@@ -34,6 +34,7 @@
     "id",
     "job_api_key",
     "job_automation_ids",
+    "job_bundle_default",
     "kinds",
     "name",
     "origin",
