@@ -51,6 +51,10 @@ TARGET_ENTRY_KEYS: Final[frozenset[str]] = frozenset(
         "policy_id",
         "agent_profile_id",
         "kinds",
+        # Job mode is an explicit operator opt-in per automation identity; the
+        # job key is separate from the Agent Server session key.
+        "job_api_key",
+        "job_automation_ids",
     }
 )
 _REQUIRED_ENTRY_KEYS: Final[frozenset[str]] = frozenset(
@@ -69,6 +73,13 @@ CODE_TARGET_KIND_UNSUPPORTED: Final[str] = "target_kind_unsupported"
 # A shape the target's kind gate admits but a run can never execute.
 CODE_PLUGIN_VARIANTS_UNSUPPORTED: Final[str] = "plugin_variants_unsupported"
 CODE_BUNDLE_SOURCE_UNSUPPORTED: Final[str] = "bundle_source_unsupported"
+# An automation the operator opted into job mode does not meet its eligibility
+# rule, so it must fail rather than run on the legacy conversation route.
+CODE_JOB_MODE_UNSUPPORTED: Final[str] = "job_mode_unsupported"
+
+# The target's build advertises this on /server_info when it serves the
+# run-scoped job API.
+JOB_CAPABILITY: Final[str] = "governed_automation_job_v1"
 
 
 class TargetConfigError(ValueError):
@@ -90,10 +101,39 @@ class AutomationTarget:
     # The kinds this target runs. None means the entry omitted ``kinds`` or set
     # it to null, and runs ``DEFAULT_KINDS``. An empty tuple runs none.
     kinds: tuple[AutomationKind, ...] | None = None
+    # The key the job API authenticates with. Required when
+    # ``job_automation_ids`` is non-empty; never the Agent Server session key,
+    # and never returned or logged.
+    job_api_key: str | None = None
+    # Automation identities the operator opted into job mode. Empty means the
+    # target runs every automation on the legacy conversation route.
+    job_automation_ids: frozenset[str] = frozenset()
 
     @property
     def allowed_kinds(self) -> tuple[AutomationKind, ...]:
         return self.kinds if self.kinds is not None else DEFAULT_KINDS
+
+    def is_job_automation(self, automation_id: object) -> bool:
+        """Whether this target's operator opted ``automation_id`` into job mode."""
+        return str(automation_id) in self.job_automation_ids
+
+
+@dataclass(frozen=True)
+class JobEligibility:
+    """Whether a run uses the job route, and why not when the operator opted in.
+
+    ``opted_in`` distinguishes the two false cases: no opt-in keeps the legacy
+    conversation route; an opted-in run that fails the rule must report its
+    reason and must not run elsewhere.
+    """
+
+    eligible: bool
+    opted_in: bool
+    reason: str | None = None
+
+    @property
+    def unavailable(self) -> bool:
+        return self.opted_in and not self.eligible
 
 
 def _origin_of(url: str) -> str:
@@ -153,6 +193,41 @@ def parse_targets(raw: str) -> dict[str, AutomationTarget]:
         capability = entry.get("capability")
         if capability is not None and not isinstance(capability, str):
             raise TargetConfigError(f"{where}: capability must be a string")
+        job_api_key = entry.get("job_api_key")
+        # An empty string is the rendered default when the job pilot is off;
+        # it means "no job credential", not a malformed one.
+        if job_api_key == "":
+            job_api_key = None
+        elif job_api_key is not None and (
+            not isinstance(job_api_key, str) or not job_api_key.strip()
+        ):
+            raise TargetConfigError(f"{where}: job_api_key must be a non-empty string")
+        raw_job_ids = entry.get("job_automation_ids")
+        job_automation_ids: frozenset[str] = frozenset()
+        if raw_job_ids is not None:
+            if not isinstance(raw_job_ids, list):
+                raise TargetConfigError(
+                    f"{where}: job_automation_ids must be a list of UUIDs"
+                )
+            resolved: set[str] = set()
+            for value in raw_job_ids:
+                try:
+                    resolved.add(str(uuid.UUID(str(value))))
+                except (TypeError, ValueError) as exc:
+                    raise TargetConfigError(
+                        f"{where}: job_automation_ids entries must be UUIDs; "
+                        f"got {value!r}"
+                    ) from exc
+            job_automation_ids = frozenset(resolved)
+        # Job mode is fail-closed: the job API has its own credential, never
+        # the Agent Server session key. An empty id list is the drain state,
+        # which keeps the key so in-flight jobs can still be cleaned.
+        if job_api_key is not None and job_api_key == entry["api_key"]:
+            raise TargetConfigError(f"{where}: job_api_key must differ from api_key")
+        if job_automation_ids and job_api_key is None:
+            raise TargetConfigError(
+                f"{where}: job_api_key is required when job_automation_ids is non-empty"
+            )
         kinds = entry.get("kinds")
         if kinds is not None:
             rejected = (
@@ -180,6 +255,8 @@ def parse_targets(raw: str) -> dict[str, AutomationTarget]:
             policy_id=entry.get("policy_id"),
             agent_profile_id=agent_profile_id,
             kinds=kinds,
+            job_api_key=job_api_key,
+            job_automation_ids=job_automation_ids,
         )
     return targets
 
@@ -268,6 +345,43 @@ def target_kind_error(target: AutomationTarget, kind: AutomationKind) -> str | N
     return f"Target {target.name!r} does not run {kind!r} automations; it runs {runs}."
 
 
+def job_eligibility(
+    target: AutomationTarget | None,
+    *,
+    automation_id: object,
+    kind: AutomationKind,
+    tarball_path: str | None,
+) -> JobEligibility:
+    """Whether a run uses job mode, decided once for setup, test and dispatch.
+
+    No opt-in keeps the legacy conversation route. An opted-in automation must
+    be a ``script`` from a stored upload: a job has no agent runtime to fetch an
+    external URL, and prompt or plugin runs need one. An opted-in run that fails
+    this rule is unavailable, not legacy: the caller reports ``reason`` and must
+    not run it elsewhere.
+    """
+    if target is None or not target.is_job_automation(automation_id):
+        return JobEligibility(eligible=False, opted_in=False)
+    if kind != "script":
+        return JobEligibility(
+            eligible=False,
+            opted_in=True,
+            reason=(
+                f"Job mode runs script automations only; this automation is {kind!r}."
+            ),
+        )
+    if parse_internal_upload_id(tarball_path or "") is None:
+        return JobEligibility(
+            eligible=False,
+            opted_in=True,
+            reason=(
+                "Job mode needs a stored upload; this automation's tarball is "
+                "a URL the target cannot fetch."
+            ),
+        )
+    return JobEligibility(eligible=True, opted_in=True)
+
+
 def validate_target_selection(
     target_id: str | None,
     *,
@@ -321,6 +435,7 @@ def automation_contract() -> dict[str, Any]:
         "required_target_entry_keys": sorted(REQUIRED_TARGET_ENTRY_KEYS),
         "plugin_source_keys": sorted(PLUGIN_SOURCE_KEYS),
         "config_path_env": CONFIG_PATH_ENV,
+        "job_capability": JOB_CAPABILITY,
     }
 
 
@@ -332,6 +447,7 @@ def validate_run_shape(
     preset_metadata: dict[str, Any] | None,
     tarball_path: str | None,
     field: str = TARGET_FIELD,
+    automation_id: object | None = None,
 ) -> None:
     """Refuse a shape the selected target admits by kind but can never run.
 
@@ -341,9 +457,28 @@ def validate_run_shape(
     upload. Both would otherwise fail every run with a run-time refusal, and a
     null target (the default backend) is never checked here. Dispatch keeps its
     own run-time refusals as the backstop for a row stored before this check.
+
+    ``automation_id`` is the stored identity on an update. When the target's
+    operator opted it into job mode, the same eligibility rule dispatch uses is
+    checked here, so an incompatible opt-in is refused at setup rather than at
+    the first run.
     """
     if target is None:
         return
+    if automation_id is not None:
+        eligibility = job_eligibility(
+            target,
+            automation_id=automation_id,
+            kind=kind,
+            tarball_path=tarball_path,
+        )
+        if eligibility.unavailable:
+            raise target_field_error(
+                field,
+                CODE_JOB_MODE_UNSUPPORTED,
+                eligibility.reason
+                or "This automation cannot run in job mode on this target.",
+            )
     if (
         kind == "plugin"
         and plugin_spec is None

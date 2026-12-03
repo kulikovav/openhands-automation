@@ -229,6 +229,12 @@ class SandboxSettings(BaseSettings):
             when the public address resolves differently inside the network
             or a firewall blocks it. Empty uses the URLs unchanged
             (default: "")
+        AUTOMATION_JOB_OUTPUT_MAX_CHARS: Longest stdout or stderr a job keeps
+            per stream, in characters (default: 1048576, the target's own
+            1 MiB per-stream result bound; 0 keeps nothing)
+        AUTOMATION_JOB_OUTPUT_RETENTION_DAYS: Days a job's stored output stays
+            readable before the logs route reports it expired (default: 30;
+            0 disables expiry)
     """
 
     default_run_duration: int = 10 * 60  # 10 minutes
@@ -251,6 +257,11 @@ class SandboxSettings(BaseSettings):
     rate_limit_max_wait: int = 60
     rate_limit_max_retries: int = 5
     sandbox_internal_url: str = ""
+    # A job's stdout and stderr are stored with the run, bounded per stream so
+    # a chatty entrypoint cannot grow the row without limit.
+    job_output_max_chars: int = Field(default=1_048_576, ge=0)
+    # How long the logs route keeps serving a job's stored output.
+    job_output_retention_days: int = Field(default=30, ge=0)
 
     model_config = {"env_prefix": "AUTOMATION_"}
 
@@ -613,8 +624,9 @@ class ServiceSettings(BaseSettings):
         AUTOMATION_TARGETS: JSON array of execution targets (governed Agent
             Servers). Each entry allows exactly: id, name, url, api_key, origin
             (defaults to the URL origin), capability, policy_id,
-            agent_profile_id. Unknown keys fail startup. Unset or empty means
-            no targets and legacy behavior.
+            agent_profile_id, kinds, job_api_key, job_automation_ids. Unknown
+            keys fail startup. Unset or empty means no targets and legacy
+            behavior.
 
         # Product telemetry (optional)
         AUTOMATION_POSTHOG_API_KEY: PostHog project key. Empty disables capture.
