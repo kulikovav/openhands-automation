@@ -85,7 +85,10 @@ from openhands.automation.utils.run_status_detail import (
     RunStatusPhase,
     make_run_status_detail,
 )
-from openhands.automation.utils.tarball_validation import parse_internal_upload_id
+from openhands.automation.utils.tarball_validation import (
+    parse_internal_upload_id,
+    stored_upload_job_compatible,
+)
 from openhands.automation.utils.time import ensure_utc, utcnow
 from openhands.sdk.automation import (
     AUTOMATION_ID_TAG,
@@ -1710,6 +1713,12 @@ def _governed_bundle_env(
     ``AGENT_SERVER_URL``, whose profile store does not hold that id — a
     worker scoping secrets by it gets a 404. The worker resolves the active
     profile of the server it talks to itself, which stays correct there.
+
+    ``AUTOMATION_PLUGIN_SOURCES`` carries the deployment's reviewed plugin
+    sources when any are configured, so a worker that asks the service to
+    start a plugin conversation can name the skill it needs without knowing
+    this deployment's fork. The start route re-validates the source and pins
+    its commit; the job never chooses either.
     """
     # Imported here: the dispatcher imports this module, and the payload
     # builder and token minter live beside the executor that owns them.
@@ -1727,6 +1736,13 @@ def _governed_bundle_env(
         # own server, whose conversations die with the run.
         "AUTOMATION_RUN_MODE": "governed",
     }
+    # The deployment's reviewed plugin sources, so a worker can name the skill
+    # it needs without hardcoding this deployment's fork. The start route still
+    # accepts only a source from this list or from the automation's own record,
+    # and it pins the commit itself.
+    reviewed_sources = get_config().service.plugin_sources
+    if reviewed_sources:
+        env["AUTOMATION_PLUGIN_SOURCES"] = reviewed_sources
     kv_secret = get_config().kv.kv_secret
     if kv_secret:
         env["AUTOMATION_KV_TOKEN"] = create_kv_token(
@@ -1960,11 +1976,18 @@ async def _execute_governed_run(
         )
         return
 
+    job_compatible: bool | None = None
+    if kind in BUNDLE_KINDS:
+        async with session_factory() as session:
+            job_compatible = await stored_upload_job_compatible(
+                automation.tarball_path, automation.org_id, session
+            )
     eligibility = job_eligibility(
         target,
         automation_id=automation.id,
         kind=kind,
         tarball_path=automation.tarball_path,
+        job_compatible=job_compatible,
     )
     if eligibility.unavailable:
         # An explicit opt-in that cannot run as a job is a configuration error,
@@ -1977,7 +2000,7 @@ async def _execute_governed_run(
             detail_kind=RunStatusDetailKind.UNKNOWN,
             source="automation_service",
             operation="validate_job_mode",
-            code=CODE_JOB_MODE_UNSUPPORTED,
+            code=eligibility.code or CODE_JOB_MODE_UNSUPPORTED,
         )
         return
     if eligibility.eligible:

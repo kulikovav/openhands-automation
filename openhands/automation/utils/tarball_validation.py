@@ -98,6 +98,25 @@ async def get_org_upload(
     return result.scalars().first()
 
 
+async def stored_upload_job_compatible(
+    tarball_path: str | None,
+    org_id: UUID,
+    session: AsyncSession,
+) -> bool | None:
+    """The stored upload's job-compatibility declaration, if there is one.
+
+    Returns None for a URL tarball, an unknown upload id, or an upload outside
+    ``org_id``: those cases keep their existing refusal or not-found rule. A
+    resolved upload answers its own flag, so setup and dispatch read the same
+    value.
+    """
+    upload_id = parse_internal_upload_id(tarball_path or "")
+    if upload_id is None:
+        return None
+    upload = await get_org_upload(session, upload_id, org_id)
+    return None if upload is None else upload.job_compatible
+
+
 async def validate_tarball_path(
     tarball_path: str,
     user_id: UUID,

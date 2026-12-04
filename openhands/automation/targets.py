@@ -75,6 +75,10 @@ CODE_BUNDLE_SOURCE_UNSUPPORTED: Final[str] = "bundle_source_unsupported"
 # An automation the operator opted into job mode does not meet its eligibility
 # rule, so it must fail rather than run on the legacy conversation route.
 CODE_JOB_MODE_UNSUPPORTED: Final[str] = "job_mode_unsupported"
+# An explicitly enrolled automation's upload did not declare that it can run
+# as a one-shot job. The group default never raises this: it leaves such an
+# upload on the conversation route instead.
+CODE_BUNDLE_JOB_INCOMPATIBLE: Final[str] = "bundle_job_incompatible"
 
 # The target's build advertises this on /server_info when it serves the
 # run-scoped job API.
@@ -129,6 +133,9 @@ class JobEligibility:
     eligible: bool
     opted_in: bool
     reason: str | None = None
+    # The refusal's named code when one applies; a plain opt-in mismatch keeps
+    # the caller's default code.
+    code: str | None = None
 
     @property
     def unavailable(self) -> bool:
@@ -355,16 +362,25 @@ def job_eligibility(
     automation_id: object,
     kind: AutomationKind,
     tarball_path: str | None,
+    job_compatible: bool | None = None,
 ) -> JobEligibility:
     """Whether a run uses job mode, decided once for setup, test and dispatch.
 
     Targets can switch their stored script and custom bundle entrypoints as a
     group or enroll individual automation IDs. Prompt and plugin runs still
-    use conversations. A bundle routed to a job must come from a stored upload.
+    use conversations. A bundle routed to a job must come from a stored upload
+    that declares job compatibility.
+
+    An explicit enrollment is a deliberate operator choice, so an upload that
+    is not job-compatible refuses the run with ``bundle_job_incompatible``.
+    ``job_bundle_default`` alone never overrides the bundle's own declaration:
+    an incompatible upload stays on the conversation route without an error.
+    ``job_compatible`` is None when there is no resolved upload, so the URL or
+    not-found refusal keeps its own code.
     """
+    explicitly_enrolled = target is not None and target.is_job_automation(automation_id)
     if target is None or not (
-        target.is_job_automation(automation_id)
-        or (target.job_bundle_default and kind in BUNDLE_KINDS)
+        explicitly_enrolled or (target.job_bundle_default and kind in BUNDLE_KINDS)
     ):
         return JobEligibility(eligible=False, opted_in=False)
     if kind not in BUNDLE_KINDS:
@@ -384,6 +400,22 @@ def job_eligibility(
                 "Job mode needs a stored upload; this automation's tarball is "
                 "a URL the target cannot fetch."
             ),
+        )
+    if job_compatible is False:
+        if not explicitly_enrolled:
+            # The group default routes bundles whose upload declares job
+            # compatibility. This bundle declares none, so it keeps the
+            # conversation route rather than failing every run.
+            return JobEligibility(eligible=False, opted_in=False)
+        return JobEligibility(
+            eligible=False,
+            opted_in=True,
+            reason=(
+                "This automation is enrolled in job mode, but its upload is "
+                "not declared job-compatible; a bundle that needs the "
+                "sandbox's own Agent Server must run as a conversation."
+            ),
+            code=CODE_BUNDLE_JOB_INCOMPATIBLE,
         )
     return JobEligibility(eligible=True, opted_in=True)
 
@@ -454,6 +486,7 @@ def validate_run_shape(
     tarball_path: str | None,
     field: str = TARGET_FIELD,
     automation_id: object | None = None,
+    job_compatible: bool | None = None,
 ) -> None:
     """Refuse a shape the selected target admits by kind but can never run.
 
@@ -465,9 +498,11 @@ def validate_run_shape(
     own run-time refusals as the backstop for a row stored before this check.
 
     ``automation_id`` is the stored identity on an update. When the target's
-    operator opted it into job mode, the same eligibility rule dispatch uses is
-    checked here, so an incompatible opt-in is refused at setup rather than at
-    the first run.
+    operator enrolled it explicitly in job mode, the same eligibility rule
+    dispatch uses is checked here, so an incompatible upload is refused at
+    setup rather than at the first run. The group ``job_bundle_default`` is
+    not an explicit opt-in: an incompatible upload is accepted here and stays
+    on the conversation route, exactly as at dispatch.
     """
     if target is None:
         return
@@ -476,11 +511,12 @@ def validate_run_shape(
         automation_id=automation_id,
         kind=kind,
         tarball_path=tarball_path,
+        job_compatible=job_compatible,
     )
     if eligibility.unavailable:
         raise target_field_error(
             field,
-            CODE_JOB_MODE_UNSUPPORTED,
+            eligibility.code or CODE_JOB_MODE_UNSUPPORTED,
             eligibility.reason
             or "This automation cannot run in job mode on this target.",
         )

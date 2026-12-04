@@ -69,7 +69,7 @@ def tarball_store(monkeypatch):
     return store
 
 
-async def store_upload(session_factory) -> str:
+async def store_upload(session_factory, *, job_compatible: bool = True) -> str:
     upload_id = uuid.uuid4()
     async with session_factory() as session:
         session.add(
@@ -78,6 +78,7 @@ async def store_upload(session_factory) -> str:
                 user_id=TEST_USER_ID,
                 org_id=TEST_ORG_ID,
                 name="bundle",
+                job_compatible=job_compatible,
                 status=UploadStatus.COMPLETED,
                 storage_path=f"uploads/{upload_id}.tar.gz",
             )
@@ -318,11 +319,113 @@ class TestJobDispatch:
         # One PUT, the ambiguous one. The second dispatch only reads the claim.
         assert len(server.put_bodies) == 1
 
+    async def test_a_declared_job_compatible_upload_admits_a_job(
+        self, async_session_factory, tarball_store, monkeypatch
+    ):
+        tarball_store.read.return_value = BUNDLE_BYTES
+        run = await make_script_run(
+            async_session_factory,
+            tarball_path=await store_upload(async_session_factory, job_compatible=True),
+        )
+        configure_target(monkeypatch, run.automation_id)
+        server = FakeJobServer()
+
+        async with server.client() as client:
+            await dispatch(run, async_session_factory, client)
+
+        stored = await reload_run(async_session_factory, run.id)
+        assert stored.execution_mode == "job"
+        assert stored.conversation_id is None
+        assert server.requests[-1] == ("PUT", f"/api/automation-jobs/{run.id}")
+
+    async def test_a_compatible_upload_under_job_bundle_default_admits_a_job(
+        self, async_session_factory, tarball_store, monkeypatch
+    ):
+        tarball_store.read.return_value = BUNDLE_BYTES
+        run = await make_script_run(
+            async_session_factory,
+            tarball_path=await store_upload(async_session_factory, job_compatible=True),
+        )
+        configure_target(
+            monkeypatch,
+            run.automation_id,
+            job_automation_ids=[],
+            job_bundle_default=True,
+        )
+        server = FakeJobServer()
+
+        async with server.client() as client:
+            await dispatch(run, async_session_factory, client)
+
+        stored = await reload_run(async_session_factory, run.id)
+        assert stored.execution_mode == "job"
+        assert stored.conversation_id is None
+        assert server.requests[-1] == ("PUT", f"/api/automation-jobs/{run.id}")
+
+    async def test_default_keeps_an_incompatible_upload_on_the_conversation_route(
+        self, async_session_factory, tarball_store, monkeypatch
+    ):
+        tarball_store.read.return_value = BUNDLE_BYTES
+        run = await make_script_run(
+            async_session_factory,
+            tarball_path=await store_upload(
+                async_session_factory, job_compatible=False
+            ),
+        )
+        configure_target(
+            monkeypatch,
+            run.automation_id,
+            job_automation_ids=[],
+            job_bundle_default=True,
+        )
+        server = FakeJobServer()
+        server.capabilities = [
+            "automation_bundle_v1",
+            "automation_bundle_env_v1",
+        ]
+
+        async with server.client() as client:
+            await dispatch(run, async_session_factory, client)
+
+        stored = await reload_run(async_session_factory, run.id)
+        # The bundle's declaration wins over the group default: no job, no
+        # refusal, and the conversation start is attempted.
+        assert stored.execution_mode is None
+        assert server.put_bodies == []
+        assert any(path == "/api/conversations" for _, path in server.requests)
+        assert (stored.status_detail or {}).get("code") != "bundle_job_incompatible"
+
+    async def test_an_explicitly_enrolled_incompatible_upload_is_refused_before_the_put(
+        self, async_session_factory, tarball_store, monkeypatch
+    ):
+        tarball_store.read.return_value = BUNDLE_BYTES
+        run = await make_script_run(
+            async_session_factory,
+            tarball_path=await store_upload(
+                async_session_factory, job_compatible=False
+            ),
+        )
+        configure_target(monkeypatch, run.automation_id)
+        server = FakeJobServer()
+
+        async with server.client() as client:
+            await dispatch(run, async_session_factory, client)
+
+        stored = await reload_run(async_session_factory, run.id)
+        assert stored.status == AutomationRunStatus.FAILED
+        assert stored.status_detail is not None
+        assert stored.status_detail["code"] == "bundle_job_incompatible"
+        assert stored.execution_mode == "job"
+        # No sandbox: no job PUT and no conversation start.
+        assert stored.execution_claim is None
+        assert server.put_bodies == []
+        assert all(path != "/api/conversations" for _, path in server.requests)
+
     async def test_no_opt_in_keeps_the_conversation_route(
         self, async_session_factory, tarball_store, monkeypatch
     ):
         tarball_store.read.return_value = BUNDLE_BYTES
-        tarball_path = await store_upload(async_session_factory)
+        tarball_path = await store_upload(async_session_factory, job_compatible=False)
         run = await make_script_run(async_session_factory, tarball_path=tarball_path)
         monkeypatch.setenv("AUTOMATION_TARGETS", json.dumps([{**BASE_ENTRY}]))
         clear_config_cache()

@@ -54,6 +54,7 @@ class UploadResponse(BaseModel):
     org_id: uuid.UUID
     name: str
     description: str | None
+    job_compatible: bool
     status: UploadStatus
     error_message: str | None
     size_bytes: int | None
@@ -80,6 +81,7 @@ class UploadResponse(BaseModel):
             org_id=upload.org_id,
             name=upload.name,
             description=upload.description,
+            job_compatible=upload.job_compatible,
             status=upload.status,
             error_message=upload.error_message,
             size_bytes=upload.size_bytes,
@@ -118,6 +120,7 @@ async def create_upload(
     request: Request,
     name: str = Query(..., min_length=1, max_length=255),
     description: str | None = Query(default=None, max_length=2000),
+    job_compatible: bool = Query(default=False),
     user: AuthenticatedUser = Depends(_require_view_automations),
     session: AsyncSession = Depends(get_session, scope="function"),
     file_store: FileStore = Depends(get_file_store),
@@ -137,6 +140,9 @@ async def create_upload(
     Query parameters:
     - name: A readable name for the upload (required, max 255 chars)
     - description: Optional description (max 2000 chars)
+    - job_compatible: Whether a governed target may run this bundle as a
+      one-shot job. Defaults to false; a bundle that needs the sandbox's own
+      Agent Server must leave it false.
 
     Headers:
     - Content-Type: Required. Must be a tarball type (application/x-tar,
@@ -175,6 +181,7 @@ async def create_upload(
         org_id=user.org_id,
         name=name,
         description=description,
+        job_compatible=job_compatible,
         status=UploadStatus.UPLOADING,
         storage_path=storage_path,
     )
