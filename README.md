@@ -31,6 +31,12 @@ Scheduled and event-driven automation execution for OpenHands Cloud. This servic
   SHA), and optional `repo_path` entries; the job receives that list in its
   bundle env as `AUTOMATION_PLUGIN_SOURCES` and may name those sources or its
   automation's own declared ones. Anything else is refused.
+- **Job-eligible uploads**: a stored upload carries `job_compatible`, default
+  `false`. A target with `job_bundle_default: true` sends only an upload that
+  declares `true` to the job API; an explicit enrollment of one that does not
+  fails `bundle_job_incompatible` and never runs on the host. A bundle that
+  needs an inner Agent Server or the deployment session key must not declare
+  `true`.
 
 For a direct callback example, see [Teams outgoing webhooks](docs/teams-webhooks.md),
 including source admission, API setup and acknowledgement behavior.

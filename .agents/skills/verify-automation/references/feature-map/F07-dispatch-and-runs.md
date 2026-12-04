@@ -9,17 +9,24 @@ tarball and an env file to the Agent Server and starts one bash chain there
 progress to `POST /v1/runs/{id}/phase` and its outcome to
 `POST /v1/runs/{id}/complete`, using the URLs and key it receives as
 environment variables. A caller can cancel a `PENDING` or `RUNNING` run.
-`GET /v1/{id}/runs` is the only read view of runs: there is no
-`GET /v1/runs/{id}`. What happens when no callback arrives (the watchdog) is
-F14; what a run leaves on the Agent Server is F16.
+`GET /v1/{id}/runs` is the only read view of a run record: there is no
+`GET /v1/runs/{id}`. A job run's bounded stdout and stderr are read by id
+through `GET /v1/runs/{id}/logs`. What happens when no callback arrives (the
+watchdog) is F14; what a run leaves on the Agent Server is F16.
 
-Source: `openhands/automation/router.py`, `openhands/automation/dispatcher.py`, `openhands/automation/execution.py`, `openhands/automation/backends/local.py`, `openhands/automation/schemas.py`, `openhands/automation/utils/run.py`, `openhands/automation/utils/run_status_detail.py`, `openhands/automation/utils/callback_error.py`, `openhands/automation/utils/conversation_outcome.py`, `openhands/automation/observability.py`, `openhands/automation/presets/`
+Source: `openhands/automation/router.py`, `openhands/automation/dispatcher.py`, `openhands/automation/execution.py`, `openhands/automation/backends/local.py`, `openhands/automation/backends/governed.py`, `openhands/automation/run_conversation_router.py`, `openhands/automation/schemas.py`, `openhands/automation/utils/run.py`, `openhands/automation/utils/run_status_detail.py`, `openhands/automation/utils/callback_error.py`, `openhands/automation/utils/conversation_outcome.py`, `openhands/automation/observability.py`, `openhands/automation/presets/`
 
 Routes: `POST /api/automation/v1/{automation_id}/dispatch`,
 `GET /api/automation/v1/{automation_id}/runs`,
 `POST /api/automation/v1/runs/{run_id}/complete`,
 `POST /api/automation/v1/runs/{run_id}/phase`,
-`POST /api/automation/v1/runs/{run_id}/cancel`
+`POST /api/automation/v1/runs/{run_id}/cancel`,
+`GET /api/automation/v1/runs/{run_id}/logs`,
+`POST /api/automation/v1/conversations`,
+`GET /api/automation/v1/conversations/{conversation_id}`,
+`GET /api/automation/v1/conversations/{conversation_id}/final_response`,
+`POST /api/automation/v1/conversations/{conversation_id}/run`,
+`POST /api/automation/v1/conversations/{conversation_id}/send`
 
 ## Sub-features
 
@@ -39,12 +46,19 @@ Routes: `POST /api/automation/v1/{automation_id}/dispatch`,
 - `F07.cancel-errors`: cancelling an unknown run is 404 `Run not found`; cancelling twice is 409.
 - `F07.runs-list`: the runs list is newest first, pages with `limit` (1..100) and `offset`, and reports `total` and `status_counts` over the automation's whole history regardless of paging; out-of-range paging is 422.
 - `F07.disabled-manual`: a manual dispatch on a disabled (`enabled=false`, `INACTIVE`) automation still runs to completion.
+- `F07.run-conversation`: a job bundle's worker starts a conversation on its target with the run-scoped KV token, reads its state and final response, sends a turn, and starts a turn; a user credential is refused, and a conversation another automation started is `404`.
+- `F07.job-logs`: `GET /v1/runs/{run_id}/logs` reports a job run's bounded `stdout` and `stderr` as `state=available` after cleanup, reports `pending` while it still executes, and `unavailable` for a conversation run.
 
 ## How to get to it (agent POV)
 
-- REST: the five routes above. Agent Canvas's "Run now" button and the
-  OpenHands extensions' `automation` skill call `POST /v1/{id}/dispatch` and
-  poll `GET /v1/{id}/runs`; there is no per-run GET.
+- REST: the dispatch, run and callback routes above, the job-logs route, and
+  the run-scoped conversation routes below. Agent Canvas's "Run now" button
+  and the OpenHands extensions' `automation` skill call
+  `POST /v1/{id}/dispatch` and poll `GET /v1/{id}/runs`; there is no per-run
+  GET.
+- A job bundle reads its logs with `GET /v1/runs/{run_id}/logs` under the user
+  key. The body carries `stdout`, `stderr`, their truncation flags, and a
+  `state` of `pending`, `available`, `unavailable` or `expired`.
 - Inside a run (the consumer of `/phase` and `/complete`):
   - the preset `setup.sh` posts `{"phase":"Installing dependencies"}` to
     `$AUTOMATION_PHASE_URL`; `main.py` posts later phases ("Agent is working
@@ -61,6 +75,21 @@ Routes: `POST /api/automation/v1/{automation_id}/dispatch`,
   `AUTOMATION_BASE_URL` (builds the callback and phase URLs),
   `AUTOMATION_LOCAL_API_KEY` (becomes `AUTOMATION_CALLBACK_API_KEY`),
   `AUTOMATION_WORKSPACE_BASE` (run directories under `automation-runs/`).
+
+### Run-scoped conversation routes
+
+A job bundle uses `POST /v1/conversations` to start, and the routes under
+`/v1/conversations/{id}` to continue, a conversation on its target. The run's
+sandbox is released when the entrypoint exits, so the conversation must live
+on the target rather than inside the job. Every call is scoped by the
+run-scoped KV token (`AUTOMATION_KV_TOKEN`): the token names the automation
+and run, the service resolves that run's target and profile, and only
+conversations tagged for the same automation are reachable. A conversation
+another automation started answers `404`. These routes are not a general
+conversation API: a user credential is refused, the target must be a governed
+agent server, and the start pins every plugin to a reviewed source. A start
+is idempotent by `conversation_id`, so a retried job does not start a second
+conversation.
 
 ## Driving it with control-automation
 
@@ -258,6 +287,30 @@ Preconditions:
   The dispatcher picks up manual runs regardless of `enabled`/`state`; only
   scheduled and event runs are held back (they become `SKIPPED`). Running it
   does not re-enable the automation.
+- **Run-scoped conversations (`F07.run-conversation`), blocked.** Requires a
+  live job run on a governed target. Set `AID` to its automation and `JR` to
+  its run id; the local map has no job runner.
+  ```sh
+  TOKEN=$(control-automation kv token --automation-id "$AID" --run-id "$JR")
+  CID=$(uuidgen | tr 'A-Z' 'a-z')
+  control-automation api POST /v1/conversations --auth none --header "Authorization: Bearer $TOKEN" --json "{\"conversation_id\":\"$CID\",\"prompt\":\"Review the change\"}" --expect 201 --check conversation_id eq "$CID" --check created eq true --save F07.run-conversation/start
+  control-automation api GET "/v1/conversations/$CID" --auth none --header "Authorization: Bearer $TOKEN" --expect 200 --check conversation_id eq "$CID" --check execution_status exists --save F07.run-conversation/state
+  control-automation api POST "/v1/conversations/$CID/send" --auth none --header "Authorization: Bearer $TOKEN" --json '{"prompt":"Review the revised change"}' --expect 200 --check execution_status exists --save F07.run-conversation/send
+  control-automation api POST "/v1/conversations/$CID/run" --auth none --header "Authorization: Bearer $TOKEN" --expect 200 --check execution_status exists --save F07.run-conversation/run
+  control-automation api GET "/v1/conversations/$CID/final_response" --auth none --header "Authorization: Bearer $TOKEN" --expect 200 --check response exists --save F07.run-conversation/final-response
+  control-automation api GET "/v1/conversations/$CID" --expect 401 --check detail eq 'A run-scoped token is required' --save F07.run-conversation/user-refused
+  ```
+  The start is idempotent: a second POST with the same `CID` returns the same
+  record with `created=false`. A conversation tagged for another automation is
+  `404` on every route.
+- **Job logs (`F07.job-logs`), blocked.** Requires a completed job run on a
+  governed target; set `JR` to its run id.
+  ```sh
+  control-automation api GET "/v1/runs/$JR/logs" --expect 200 --check state eq available --check stdout exists --check stderr exists --save F07.job-logs/available
+  ```
+  A job still executing reports `state=pending`; a conversation run reports
+  `state=unavailable`; retained output past its retention window reports
+  `state=expired`. Only `available` carries `stdout` and `stderr`.
 
 ## Gotchas
 
