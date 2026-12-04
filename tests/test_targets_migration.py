@@ -102,7 +102,7 @@ def test_upgrade_from_the_pre_136_fork_keeps_existing_columns(tmp_path):
 
     with sqlite3.connect(tmp_path / "legacy-fork.db") as con:
         version = con.execute("SELECT version_num FROM alembic_version").fetchone()
-    assert version == ("047",)
+    assert version == ("048",)
 
 
 def test_downgrade_removes_target_columns(tmp_path):

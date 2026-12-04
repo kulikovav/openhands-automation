@@ -34,6 +34,9 @@ TARGET_URL = "https://governed.example:8443"
 TARGET_SECRET = "sk-target-secret-do-not-leak"
 PROFILE_ID = "0a1b2c3d-0000-4000-8000-000000000042"
 KV_SECRET = "test-kv-secret-key-for-testing-only"
+PLUGIN_SOURCE = "github:acme/extensions"
+PLUGIN_REF = "a" * 40
+PLUGIN_REPO_PATH = "skills/comment-cleanup"
 TARGET_ENTRY = {
     "id": TARGET_ID,
     "name": "Governed Sandbox",
@@ -52,12 +55,15 @@ class _Target:
     def __init__(self, conversation_id: uuid.UUID, tags: dict[str, str]):
         self.conversation_id = conversation_id
         self.tags = tags
+        self.capabilities = ["conversation_plugins_v1"]
         self.requests: list[httpx.Request] = []
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
         if request.url.path == "/api/settings/secrets":
             return httpx.Response(200, json={"secrets": []})
+        if request.url.path == "/server_info":
+            return httpx.Response(200, json={"capabilities": self.capabilities})
         if request.url.path == "/api/conversations" and request.method == "POST":
             return httpx.Response(201, json={"id": str(self.conversation_id)})
         if (
@@ -94,6 +100,18 @@ def target_config(monkeypatch):
     """One governed target, and the secret the run-scoped tokens are signed with."""
     monkeypatch.setenv("AUTOMATION_TARGETS", json.dumps([TARGET_ENTRY]))
     monkeypatch.setenv("AUTOMATION_KV_SECRET", KV_SECRET)
+    monkeypatch.setenv(
+        "AUTOMATION_PLUGIN_SOURCES",
+        json.dumps(
+            [
+                {
+                    "source": PLUGIN_SOURCE,
+                    "ref": PLUGIN_REF,
+                    "repo_path": PLUGIN_REPO_PATH,
+                }
+            ]
+        ),
+    )
     clear_config_cache()
     yield
     clear_config_cache()
@@ -267,3 +285,163 @@ async def test_a_user_credential_cannot_read_a_final_response(
         or not request.url.path.endswith("/agent_final_response")
         for request in target.requests
     )
+
+
+async def test_a_run_starts_a_conversation_with_a_reviewed_pinned_plugin(
+    client, target, run_with_token
+):
+    # Act
+    response = await client.post(
+        CONVERSATIONS_URL,
+        headers=run_with_token[2],
+        json={
+            "conversation_id": str(target.conversation_id),
+            "prompt": "Clean the comments in src/msg.py",
+            "plugins": [
+                {
+                    "source": PLUGIN_SOURCE,
+                    "repo_path": PLUGIN_REPO_PATH,
+                    "config": {"level": 2},
+                }
+            ],
+        },
+    )
+
+    # Assert
+    assert response.status_code == 201
+    [payload] = target.posts()
+    assert payload["plugins"] == [
+        {
+            "source": PLUGIN_SOURCE,
+            "ref": PLUGIN_REF,
+            "repo_path": PLUGIN_REPO_PATH,
+            "config": {"level": 2},
+        }
+    ]
+
+
+async def test_a_run_starts_a_conversation_with_a_source_its_automation_declares(
+    client, target, run_with_token, async_session, monkeypatch
+):
+    # Arrange: no deployment-wide source, only the automation's own plugin.
+    monkeypatch.setenv("AUTOMATION_PLUGIN_SOURCES", "[]")
+    clear_config_cache()
+    automation, _, headers = run_with_token
+    automation.preset_metadata = {
+        "preset_type": "plugin",
+        "plugins": [
+            {
+                "source": PLUGIN_SOURCE,
+                "ref": PLUGIN_REF,
+                "repo_path": "plugins/other",
+            }
+        ],
+    }
+    await async_session.flush()
+
+    # Act
+    response = await client.post(
+        CONVERSATIONS_URL,
+        headers=headers,
+        json={
+            "conversation_id": str(target.conversation_id),
+            "prompt": "Clean the comments",
+            "plugins": [{"source": PLUGIN_SOURCE, "repo_path": PLUGIN_REPO_PATH}],
+        },
+    )
+
+    # Assert
+    assert response.status_code == 201
+    [payload] = target.posts()
+    assert payload["plugins"] == [
+        {
+            "source": PLUGIN_SOURCE,
+            "ref": PLUGIN_REF,
+            "repo_path": PLUGIN_REPO_PATH,
+        }
+    ]
+
+
+async def test_a_local_plugin_source_is_refused(client, target, run_with_token):
+    # Act
+    response = await client.post(
+        CONVERSATIONS_URL,
+        headers=run_with_token[2],
+        json={
+            "conversation_id": str(target.conversation_id),
+            "prompt": "Clean the comments",
+            "plugins": [{"source": "/tmp/local-plugin"}],
+        },
+    )
+
+    # Assert
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "plugin_source_refused"
+    assert target.posts() == []
+
+
+async def test_a_plugin_source_the_automation_did_not_declare_is_refused(
+    client, target, run_with_token
+):
+    # Act
+    response = await client.post(
+        CONVERSATIONS_URL,
+        headers=run_with_token[2],
+        json={
+            "conversation_id": str(target.conversation_id),
+            "prompt": "Clean the comments",
+            "plugins": [{"source": "github:evil/plugin", "ref": PLUGIN_REF}],
+        },
+    )
+
+    # Assert
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "plugin_source_not_reviewed"
+    assert target.posts() == []
+
+
+async def test_a_run_cannot_choose_the_plugin_commit(client, target, run_with_token):
+    # Act
+    response = await client.post(
+        CONVERSATIONS_URL,
+        headers=run_with_token[2],
+        json={
+            "conversation_id": str(target.conversation_id),
+            "prompt": "Clean the comments",
+            "plugins": [
+                {
+                    "source": PLUGIN_SOURCE,
+                    "repo_path": PLUGIN_REPO_PATH,
+                    "ref": "b" * 40,
+                }
+            ],
+        },
+    )
+
+    # Assert
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "plugin_ref_not_reviewed"
+    assert target.posts() == []
+
+
+async def test_a_target_without_the_plugin_capability_refuses_the_start(
+    client, target, run_with_token
+):
+    # Arrange
+    target.capabilities = []
+
+    # Act
+    response = await client.post(
+        CONVERSATIONS_URL,
+        headers=run_with_token[2],
+        json={
+            "conversation_id": str(target.conversation_id),
+            "prompt": "Clean the comments",
+            "plugins": [{"source": PLUGIN_SOURCE, "repo_path": PLUGIN_REPO_PATH}],
+        },
+    )
+
+    # Assert
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "plugins_unsupported"
+    assert target.posts() == []

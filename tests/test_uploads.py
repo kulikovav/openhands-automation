@@ -58,6 +58,7 @@ class TestUploadResponse:
         upload.org_id = uuid.uuid4()
         upload.name = "test-upload"
         upload.description = "Test description"
+        upload.job_compatible = True
         upload.status = UploadStatus.COMPLETED
         upload.error_message = None
         upload.size_bytes = 1024
@@ -70,6 +71,7 @@ class TestUploadResponse:
         response = UploadResponse.from_model(upload)
 
         assert response.status == UploadStatus.COMPLETED
+        assert response.job_compatible is True
         # tarball_path uses configurable internal URL scheme
         assert response.tarball_path == build_internal_url(upload_id)
 
@@ -81,6 +83,7 @@ class TestUploadResponse:
         upload.org_id = uuid.uuid4()
         upload.name = "test-upload"
         upload.description = None
+        upload.job_compatible = False
         upload.status = UploadStatus.FAILED
         upload.error_message = "File too large"
         upload.size_bytes = 2000000
@@ -220,6 +223,52 @@ class TestCreateUpload:
         # Assert
         assert response.status_code == 201
         assert response.json()["status"] == "COMPLETED"
+
+    async def test_omitted_job_compatibility_defaults_to_false(self, readonly_client):
+        """An upload that does not declare job compatibility cannot run a job."""
+        file_store = MagicMock()
+        file_store.write_stream = AsyncMock(return_value=4)
+        app.dependency_overrides[get_file_store] = lambda: file_store
+
+        response = await readonly_client.post(
+            "/api/automation/v1/uploads",
+            params={"name": "conversation-only"},
+            content=b"data",
+            headers={"Content-Type": "application/gzip"},
+        )
+
+        assert response.status_code == 201
+        assert response.json()["job_compatible"] is False
+
+    async def test_declared_job_compatibility_is_returned_on_create_list_and_get(
+        self, readonly_client
+    ):
+        """The one explicit declaration survives every upload read."""
+        file_store = MagicMock()
+        file_store.write_stream = AsyncMock(return_value=4)
+        app.dependency_overrides[get_file_store] = lambda: file_store
+
+        created = await readonly_client.post(
+            "/api/automation/v1/uploads",
+            params={"name": "job-bundle", "job_compatible": "true"},
+            content=b"data",
+            headers={"Content-Type": "application/gzip"},
+        )
+
+        assert created.status_code == 201
+        upload = created.json()
+        assert upload["job_compatible"] is True
+
+        fetched = await readonly_client.get(
+            f"/api/automation/v1/uploads/{upload['id']}"
+        )
+        assert fetched.status_code == 200
+        assert fetched.json()["job_compatible"] is True
+
+        listed = await readonly_client.get("/api/automation/v1/uploads")
+        assert listed.status_code == 200
+        matching = [u for u in listed.json()["uploads"] if u["id"] == upload["id"]]
+        assert [u["job_compatible"] for u in matching] == [True]
 
 
 class TestDeleteUpload:

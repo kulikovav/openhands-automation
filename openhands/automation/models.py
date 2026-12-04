@@ -775,6 +775,12 @@ class TarballUpload(Base):
     # User-provided metadata
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Whether the bundle can run as a one-shot job. A bundle that needs the
+    # sandbox's own Agent Server cannot, so an upload declares this explicitly.
+    # Omitted at upload time means false.
+    job_compatible: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
 
     # Upload status
     status: Mapped[UploadStatus] = mapped_column(

@@ -563,6 +563,46 @@ def require_pinned_plugin_refs(plugins: list[PluginSource]) -> None:
             )
 
 
+REVIEWED_PLUGIN_SOURCES_ENV: Final[str] = "AUTOMATION_PLUGIN_SOURCES"
+
+
+def parse_reviewed_plugin_sources(raw: str) -> list[AutomationPluginSource]:
+    """The deployment-wide plugin sources a run-scoped start may load.
+
+    ``raw`` is the JSON array in ``AUTOMATION_PLUGIN_SOURCES``. Every entry is a
+    full plugin source, with a pinned commit and no local path: the target
+    fetches it for a conversation the job did not author, so the deployment
+    owner reviews the source and the commit, not the job.
+
+    Raises:
+        PluginSpecError: when the value is not a JSON array of reviewed sources.
+    """
+    if not raw.strip():
+        return []
+    try:
+        items = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise PluginSpecError(
+            f"{REVIEWED_PLUGIN_SOURCES_ENV} must be a JSON array of plugin sources"
+        ) from exc
+    if not isinstance(items, list):
+        raise PluginSpecError(
+            f"{REVIEWED_PLUGIN_SOURCES_ENV} must be a JSON array of plugin sources"
+        )
+    sources: list[AutomationPluginSource] = []
+    for item in items:
+        try:
+            source = AutomationPluginSource.model_validate(item)
+        except ValidationError as exc:
+            raise PluginSpecError(
+                f"{REVIEWED_PLUGIN_SOURCES_ENV} has an invalid plugin source: {exc}"
+            ) from exc
+        validate_plugin_source_allowed(source, allow_local_sources=False)
+        require_pinned_plugin_refs([source.to_sdk_source()])
+        sources.append(source)
+    return sources
+
+
 async def pin_plugin_refs(
     plugins: list[dict[str, Any]],
     *,

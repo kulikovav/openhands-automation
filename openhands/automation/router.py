@@ -165,6 +165,7 @@ from openhands.automation.utils.tarball_validation import (
     get_org_upload,
     is_http_url,
     parse_internal_upload_id,
+    stored_upload_job_compatible,
     validate_tarball_path,
 )
 from openhands.automation.utils.templates import (
@@ -301,6 +302,9 @@ async def create_automation(
         plugin_spec=None,
         preset_metadata=preset_metadata,
         tarball_path=body.tarball_path,
+        job_compatible=await stored_upload_job_compatible(
+            body.tarball_path, user.org_id, session
+        ),
     )
     await authorize_factory_for_create(session, user, body.factory_id)
     await validate_parser_registry(
@@ -1032,10 +1036,11 @@ async def update_automation(
                 ),
             )
     resulting_target_id = update_data.get("target_id", auto.target_id)
+    resulting_tarball_path = update_data.get("tarball_path", auto.tarball_path)
     resulting_kind = classify_automation(
         preset_metadata=auto.preset_metadata,
         plugin_spec=update_data.get("plugin_spec", auto.plugin_spec),
-        tarball_path=update_data.get("tarball_path", auto.tarball_path),
+        tarball_path=resulting_tarball_path,
         entrypoint=update_data.get("entrypoint", auto.entrypoint),
     )
     if resulting_target_id or "target_id" in update_data:
@@ -1044,8 +1049,11 @@ async def update_automation(
             kind=resulting_kind,
             plugin_spec=update_data.get("plugin_spec", auto.plugin_spec),
             preset_metadata=auto.preset_metadata,
-            tarball_path=update_data.get("tarball_path", auto.tarball_path),
+            tarball_path=resulting_tarball_path,
             automation_id=auto.id,
+            job_compatible=await stored_upload_job_compatible(
+                resulting_tarball_path, auto.org_id, session
+            ),
         )
     # Same ownership check as create. Only a new value is checked: resending the
     # stored path cannot grant anything the row does not already have, and that
