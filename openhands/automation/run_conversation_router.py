@@ -15,6 +15,7 @@ reachable through it.
 from __future__ import annotations
 
 import uuid
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from typing import Annotated, Any
 
@@ -30,18 +31,44 @@ from openhands.automation.backends.base import ConversationStart
 from openhands.automation.backends.governed import (
     GovernedConversationBackend,
     TargetCapabilityError,
+    _governed_plugin_sources,
 )
 from openhands.automation.config import get_config
 from openhands.automation.db import get_session
 from openhands.automation.models import Automation, AutomationRun
-from openhands.automation.targets import AutomationTarget, resolve_target
+from openhands.automation.plugin_specs import (
+    AutomationPluginSource,
+    PluginSpecError,
+    parse_reviewed_plugin_sources,
+    pin_plugin_refs,
+    plugin_start_sources,
+    validate_plugin_source_allowed,
+)
+from openhands.automation.targets import (
+    AutomationTarget,
+    plugin_preset_sources,
+    resolve_target,
+)
 from openhands.automation.utils.kv import KVTokenError, verify_kv_token
 from openhands.sdk.automation import AUTOMATION_ID_TAG
+from openhands.sdk.secret import SecretValue
 
 
 router = APIRouter(prefix="/v1/conversations", tags=["Run conversations"])
 
 _TURN = {"role": "user"}
+
+
+class StartPluginSource(AutomationPluginSource):
+    """A plugin a run asks its target's new conversation to load.
+
+    The service pins the source from the automation's or the deployment's
+    reviewed source, so a job cannot choose a branch, a different commit, or a
+    local path. ``config`` is the install-time configuration a plugin-backed
+    conversation may carry.
+    """
+
+    config: dict[str, Any] | None = None
 
 
 class StartConversationBody(BaseModel):
@@ -50,6 +77,7 @@ class StartConversationBody(BaseModel):
     conversation_id: uuid.UUID
     prompt: str = Field(min_length=1)
     title: str | None = None
+    plugins: list[StartPluginSource] = Field(default_factory=list, max_length=8)
 
 
 class SendTurnBody(BaseModel):
@@ -78,6 +106,130 @@ def _not_found(detail: str) -> HTTPException:
 
 def _upstream(detail: str) -> HTTPException:
     return HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=detail)
+
+
+def _plugin_refused(code: str, message: str) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        detail={"code": code, "message": message},
+    )
+
+
+def _reviewed_source(
+    requested: StartPluginSource,
+    sources: list[AutomationPluginSource],
+    *,
+    exact_path: bool,
+) -> AutomationPluginSource | None:
+    """The first reviewed source that covers ``requested``, or None.
+
+    A deployment-reviewed entry may name a ``repo_path``: it then reviews
+    exactly that plugin. An entry without one reviews the source, so any plugin
+    path inside it is allowed at the same pinned commit. An automation's own
+    declaration reviews its source repository, because that automation already
+    runs code from it.
+    """
+    for source in sources:
+        if source.source != requested.source:
+            continue
+        if (
+            exact_path
+            and source.repo_path is not None
+            and source.repo_path != requested.repo_path
+        ):
+            continue
+        return source
+    return None
+
+
+async def _declared_plugin_sources(
+    scope: RunScope, client: httpx.AsyncClient
+) -> list[AutomationPluginSource]:
+    """The plugin sources the calling automation itself declares.
+
+    A plugin spec or a plugin preset is resolved the way dispatch resolves it,
+    with the target's own secret store, and every ref is replaced by its commit
+    SHA. A run with no plugin declaration has none, so a job it starts can load
+    only a deployment-reviewed source.
+    """
+    automation = scope.automation
+    if automation.plugin_spec is None and not plugin_preset_sources(
+        automation.preset_metadata
+    ):
+        return []
+
+    async def target_secrets(names: Collection[str]) -> Mapping[str, SecretValue]:
+        if not names:
+            return {}
+        return (await scope.backend.plugin_source_secrets(client, names)).preflight
+
+    try:
+        payloads = await _governed_plugin_sources(automation, target_secrets)
+        pinned = await pin_plugin_refs(
+            payloads, allow_local_sources=False, secrets=target_secrets
+        )
+        declared: list[AutomationPluginSource] = []
+        for item in pinned:
+            source = StartPluginSource.model_validate(item)
+            validate_plugin_source_allowed(source, allow_local_sources=False)
+            declared.append(source)
+    except (PluginSpecError, ValueError) as exc:
+        raise _plugin_refused("plugin_spec_unresolved", str(exc)) from exc
+    return declared
+
+
+async def _start_plugins(
+    scope: RunScope,
+    client: httpx.AsyncClient,
+    requested: list[StartPluginSource],
+) -> list[dict[str, Any]]:
+    """Resolve the plugins a start may load to their reviewed, pinned payloads.
+
+    A job names a source, never a commit: the commit comes from the
+    automation's own pinned declaration or from the deployment's reviewed list.
+    A local path is refused even before the match, and a source in neither list
+    is refused outright, so this route cannot load arbitrary code.
+    """
+    if not requested:
+        return []
+    try:
+        reviewed = parse_reviewed_plugin_sources(get_config().service.plugin_sources)
+    except PluginSpecError as exc:
+        raise _plugin_refused("plugin_sources_invalid", str(exc)) from exc
+
+    declared: list[AutomationPluginSource] | None = None
+    plugins: list[dict[str, Any]] = []
+    for item in requested:
+        try:
+            validate_plugin_source_allowed(item, allow_local_sources=False)
+        except PluginSpecError as exc:
+            raise _plugin_refused("plugin_source_refused", str(exc)) from exc
+        source = _reviewed_source(item, reviewed, exact_path=True)
+        if source is None:
+            if declared is None:
+                declared = await _declared_plugin_sources(scope, client)
+            source = _reviewed_source(item, declared, exact_path=False)
+        if source is None:
+            raise _plugin_refused(
+                "plugin_source_not_reviewed",
+                (
+                    f"Plugin source {item.source!r} is not declared by this "
+                    "automation and is not one of the deployment's reviewed "
+                    "plugin sources"
+                ),
+            )
+        if item.ref is not None and item.ref != source.ref:
+            raise _plugin_refused(
+                "plugin_ref_not_reviewed",
+                f"Plugin source {item.source!r} is pinned by the service; omit ref",
+            )
+        [resolved] = plugin_start_sources(source, source.ref)
+        if item.repo_path is not None:
+            resolved["repo_path"] = item.repo_path
+        if item.config:
+            resolved["config"] = item.config
+        plugins.append(resolved)
+    return plugins
 
 
 async def get_run_scope(
@@ -227,7 +379,8 @@ async def start_conversation(
             str(scope.automation.agent_profile_id)
             if scope.automation.agent_profile_id
             else None
-        )
+        ),
+        plugins=await _start_plugins(scope, client, body.plugins),
     )
     try:
         prepared = await scope.backend.prepare_start(client, scope.automation, start)
@@ -262,6 +415,8 @@ async def start_conversation(
         payload["secrets"] = prepared.secrets
     if prepared.repositories:
         payload["repositories"] = prepared.repositories
+    if start.plugins:
+        payload["plugins"] = start.plugins
     max_iterations = (scope.automation.preset_metadata or {}).get("max_iterations")
     if max_iterations is not None:
         payload["max_iterations"] = max_iterations

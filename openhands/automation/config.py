@@ -628,6 +628,11 @@ class ServiceSettings(BaseSettings):
             job_bundle_default. Unknown
             keys fail startup. Unset or empty means no targets and legacy
             behavior.
+        AUTOMATION_PLUGIN_SOURCES: JSON array of deployment-reviewed plugin
+            sources a run-scoped conversation start may load. Each entry is
+            {"source", "ref", "repo_path"?}; ref must be a full commit SHA and
+            source must not be local. Unset means only an automation's own
+            declared sources are allowed.
 
         # Product telemetry (optional)
         AUTOMATION_POSTHOG_API_KEY: PostHog project key. Empty disables capture.
@@ -701,6 +706,13 @@ class ServiceSettings(BaseSettings):
     # legacy behavior. Parsed and validated by openhands.automation.targets,
     # which never logs or returns api_key.
     targets: str = ""
+
+    # Deployment-wide plugin sources a run-scoped conversation start may load
+    # (AUTOMATION_PLUGIN_SOURCES): a JSON array of {"source", "ref",
+    # "repo_path"} entries. Every entry needs a full commit SHA and no local
+    # path. A job's own automation may also declare a source; anything else is
+    # refused. Unset means a job can load only its automation's sources.
+    plugin_sources: str = ""
 
     # Background workers
     scheduler_interval_seconds: int = 60
@@ -826,6 +838,14 @@ class ServiceSettings(BaseSettings):
         from openhands.automation.targets import parse_targets
 
         parse_targets(self.targets)
+        return self
+
+    @model_validator(mode="after")
+    def validate_plugin_sources_config(self) -> "ServiceSettings":
+        """Reject a reviewable-source list that names a moving or local source."""
+        from openhands.automation.plugin_specs import parse_reviewed_plugin_sources
+
+        parse_reviewed_plugin_sources(self.plugin_sources)
         return self
 
     @property

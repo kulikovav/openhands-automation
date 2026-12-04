@@ -816,6 +816,14 @@ class TestGovernedBundles:
         """A bundle's worker reaches the automation service the only way a
         sandbox can: the target's public origin, with a run-scoped KV token."""
         monkeypatch.setenv("AUTOMATION_KV_SECRET", "run-secret-for-testing-0123456789")
+        plugin_sources = [
+            {
+                "source": "github:acme/extensions",
+                "ref": "a" * 40,
+                "repo_path": "skills/comment-cleanup",
+            }
+        ]
+        monkeypatch.setenv("AUTOMATION_PLUGIN_SOURCES", json.dumps(plugin_sources))
         clear_config_cache()
         tarball_store.read.return_value = BUNDLE_BYTES
         tarball_path = await store_upload(async_session_factory, BUNDLE_BYTES)
@@ -837,6 +845,7 @@ class TestGovernedBundles:
         env = dict(payload["bundle"]["env"])
         assert env["AUTOMATION_API_URL"] == f"{TARGET_ORIGIN}/api/automation"
         assert env["AUTOMATION_RUN_MODE"] == "governed"
+        assert json.loads(env["AUTOMATION_PLUGIN_SOURCES"]) == plugin_sources
         claims = verify_kv_token(
             "run-secret-for-testing-0123456789", env["AUTOMATION_KV_TOKEN"]
         )

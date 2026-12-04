@@ -21,6 +21,16 @@ Scheduled and event-driven automation execution for OpenHands Cloud. This servic
   governed start on a local workspace with non-empty config writes a
   per-conversation copy, named in the conversation's `AUTOMATION_CONFIG_PATH`.
   Empty config writes nothing.
+- **Run-scoped plugin starts**: a governed run's worker starts its own
+  conversations through `POST /api/automation/v1/conversations` with the
+  run-scoped KV token. The start may name plugin sources, but the service
+  resolves and pins them: it refuses a local path, refuses a source the
+  automation does not declare, and refuses a target that does not advertise
+  `conversation_plugins_v1`. A deployment can review sources once with
+  `AUTOMATION_PLUGIN_SOURCES`, a JSON array of `source`, `ref` (a full commit
+  SHA), and optional `repo_path` entries; the job receives that list in its
+  bundle env as `AUTOMATION_PLUGIN_SOURCES` and may name those sources or its
+  automation's own declared ones. Anything else is refused.
 
 For a direct callback example, see [Teams outgoing webhooks](docs/teams-webhooks.md),
 including source admission, API setup and acknowledgement behavior.

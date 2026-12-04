@@ -480,6 +480,71 @@ class TestCreateValidation:
         )
         assert plugin.status_code == 201, plugin.text
 
+    async def test_an_incompatible_upload_keeps_the_conversation_route(
+        self, async_client, async_session_factory, targets_env, monkeypatch
+    ):
+        """The group default does not override the upload's declaration."""
+        monkeypatch.setenv(
+            "AUTOMATION_TARGETS",
+            json.dumps(
+                [
+                    {
+                        **TARGET_ENTRY,
+                        "kinds": ["script"],
+                        "job_api_key": "sk-job-secret",
+                        "job_bundle_default": True,
+                    }
+                ]
+            ),
+        )
+        clear_config_cache()
+        response = await async_client.post(
+            f"{BASE}",
+            json=_raw_body(
+                "Script",
+                target_id=TARGET_ID,
+                template={"id": "bundle", "version": "1.0.0"},
+                tarball_path=await _store_upload(async_session_factory),
+            ),
+        )
+        assert response.status_code == 201, response.text
+        assert response.json()["target_id"] == TARGET_ID
+
+    async def test_an_explicitly_enrolled_incompatible_upload_is_refused_at_update(
+        self, async_client, async_session_factory, targets_env, monkeypatch
+    ):
+        """An explicit opt-in that cannot run fails at setup, not at run time."""
+        created = await async_client.post(
+            f"{BASE}",
+            json=_raw_body(
+                "Script",
+                template={"id": "bundle", "version": "1.0.0"},
+                tarball_path=await _store_upload(async_session_factory),
+            ),
+        )
+        assert created.status_code == 201, created.text
+        automation = created.json()
+
+        monkeypatch.setenv(
+            "AUTOMATION_TARGETS",
+            json.dumps(
+                [
+                    {
+                        **TARGET_ENTRY,
+                        "kinds": ["script"],
+                        "job_api_key": "sk-job-secret",
+                        "job_automation_ids": [automation["id"]],
+                    }
+                ]
+            ),
+        )
+        clear_config_cache()
+        response = await async_client.patch(
+            f"{BASE}/{automation['id']}", json={"target_id": TARGET_ID}
+        )
+        assert response.status_code == 422
+        assert _error_codes(response) == [("target_id", "bundle_job_incompatible")]
+
     async def test_prompt_refused_when_the_target_lists_only_plugin(
         self, async_client, targets_env, monkeypatch
     ):
