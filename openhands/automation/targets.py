@@ -29,7 +29,7 @@ AUTOMATION_KINDS: Final[tuple[AutomationKind, ...]] = get_args(AutomationKind)
 # whole exported record, so a stale export fails even when the version is
 # unchanged. Bump it only to mark a deliberately incompatible contract
 # revision.
-CONTRACT_VERSION: Final[int] = 1
+CONTRACT_VERSION: Final[int] = 2
 
 # The kinds a conversation start runs from a preset. The rest ride one bundle,
 # which the service builds from a stored upload: a custom tarball with an
@@ -57,7 +57,7 @@ TARGET_ENTRY_KEYS: Final[frozenset[str]] = frozenset(
     }
 )
 _REQUIRED_ENTRY_KEYS: Final[frozenset[str]] = frozenset(
-    {"id", "name", "url", "api_key", "agent_profile_id"}
+    {"id", "name", "url", "api_key"}
 )
 # Public alias for the export; parsing keeps ``_REQUIRED_ENTRY_KEYS``.
 REQUIRED_TARGET_ENTRY_KEYS: Final[frozenset[str]] = _REQUIRED_ENTRY_KEYS

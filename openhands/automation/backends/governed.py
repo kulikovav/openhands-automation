@@ -722,6 +722,26 @@ class GovernedConversationBackend(ExecutionBackend):
     def _headers(self) -> dict[str, str]:
         return {"X-Session-API-Key": self._require_target().api_key}
 
+    async def _active_agent_profile_id(self, client: httpx.AsyncClient) -> str | None:
+        """The target's active profile, which its shared library reports.
+
+        A failed read raises, so the dispatcher's transient retry covers it.
+        Only a successful answer with no active profile is a terminal start
+        error.
+        """
+        target = self._require_target()
+        response = await client.get(
+            f"{target.url}/api/agent-profiles", headers=self._headers()
+        )
+        response.raise_for_status()
+        payload = response.json()
+        value = (
+            payload.get("active_agent_profile_id")
+            if isinstance(payload, dict)
+            else None
+        )
+        return str(value) if value else None
+
     def _start_pending_within_grace(self) -> bool:
         """Whether a start is still in flight and its record may not exist yet.
 
@@ -1020,8 +1040,14 @@ class GovernedConversationBackend(ExecutionBackend):
             if automation.agent_profile_id
             else target.agent_profile_id
         )
-        if effective_profile:
-            payload["agent_profile_id"] = effective_profile
+        if effective_profile is None:
+            effective_profile = await self._active_agent_profile_id(client)
+        if effective_profile is None:
+            return StartOutcome(
+                error="Target has no active agent profile",
+                code="conversation_error",
+            )
+        payload["agent_profile_id"] = effective_profile
         # A prompt preset carries no iteration budget; only a preset that does
         # sends it.
         if preset.get("max_iterations") is not None:
