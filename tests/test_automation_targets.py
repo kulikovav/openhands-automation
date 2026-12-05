@@ -256,6 +256,16 @@ def test_missing_required_key_is_rejected():
         parse_targets(json.dumps([{"id": "x", "name": "x"}]))
 
 
+def test_agent_profile_id_is_optional():
+    entry = {
+        key: value for key, value in TARGET_ENTRY.items() if key != "agent_profile_id"
+    }
+
+    target = parse_targets(json.dumps([entry]))[TARGET_ID]
+
+    assert target.agent_profile_id is None
+
+
 def test_job_mode_entry_keeps_its_separate_key_and_ids():
     automation_id = str(uuid.uuid4())
     target = parse_targets(

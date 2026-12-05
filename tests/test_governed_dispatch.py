@@ -146,6 +146,8 @@ class FakeGovernedServer:
         self.secret_queries: list[dict] = []
         self.secret_body: object = _UNSET
         self.capabilities: list[str] = ["conversation_repositories_v1"]
+        self.active_profile_id: str | None = PROFILE_ID
+        self.agent_profiles_status = 200
         self.payloads: list[dict] = []
         # The bash events the conversation's entrypoint wrote, as the
         # conversation-scoped search route answers them: command id ->
@@ -179,6 +181,19 @@ class FakeGovernedServer:
 
         if method == "GET" and path == "/server_info":
             return httpx.Response(200, json={"capabilities": self.capabilities})
+
+        if method == "GET" and path == "/api/agent-profiles":
+            if self.agent_profiles_status != 200:
+                return httpx.Response(
+                    self.agent_profiles_status, json={"detail": "unavailable"}
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "profiles": [{"id": self.active_profile_id, "name": "default"}],
+                    "active_agent_profile_id": self.active_profile_id,
+                },
+            )
 
         if method == "PATCH" and path.startswith("/api/conversations/"):
             self.titles.append(json.loads(request.content))
@@ -558,6 +573,50 @@ class TestConfiguredSecretsAndRepositories:
         [payload] = server.payloads
         assert payload["agent_profile_id"] == selected
         assert server.secret_queries == [{"agent_profile_id": selected}]
+
+    async def test_a_target_without_a_profile_uses_its_active_profile(
+        self, async_session_factory, targets_env, monkeypatch
+    ):
+        """A target that pins no profile starts from its own active profile.
+
+        The shared library gives every backend the same ids, so the target
+        needs no separate pin.
+        """
+        entry = {
+            key: value
+            for key, value in TARGET_ENTRY.items()
+            if key != "agent_profile_id"
+        }
+        monkeypatch.setenv("AUTOMATION_TARGETS", json.dumps([entry]))
+        clear_config_cache()
+        active = "0a1b2c3d-0000-4000-8000-0000000000aa"
+        run = await make_run(async_session_factory)
+        server = FakeGovernedServer(async_session_factory, run.id)
+        server.active_profile_id = active
+
+        async with server.client() as client:
+            await dispatch(run, async_session_factory, client)
+
+        [payload] = server.payloads
+        assert payload["agent_profile_id"] == active
+
+    async def test_a_failed_active_profile_read_raises_for_the_retry(
+        self, async_session_factory, targets_env, monkeypatch
+    ):
+        """A failed profile read is transient, not a terminal start error."""
+        entry = {
+            key: value for key, value in TARGET_ENTRY.items() if key != "agent_profile_id"
+        }
+        monkeypatch.setenv("AUTOMATION_TARGETS", json.dumps([entry]))
+        clear_config_cache()
+        run = await make_run(async_session_factory)
+        server = FakeGovernedServer(async_session_factory, run.id)
+        server.agent_profiles_status = 500
+        backend = GovernedConversationBackend(run)
+
+        async with server.client() as client:
+            with pytest.raises(httpx.HTTPStatusError):
+                await backend._active_agent_profile_id(client)
 
     async def test_the_start_preclones_a_repository_with_its_integration_secret(
         self, async_session_factory, targets_env
