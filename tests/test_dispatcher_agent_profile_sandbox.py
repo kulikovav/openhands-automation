@@ -350,19 +350,30 @@ async def test_a_refused_profile_fails_with_the_servers_code_and_message(
     assert result.run.error_detail == expected
 
 
-async def test_a_server_error_stays_transient(async_session_factory, mock_settings):
-    api = FakeOpenHandsApi(
-        profile_start=(503, {"code": "agent_profile_store_unavailable"})
-    )
-    run = await _run(async_session_factory, agent_profile_id=PROFILE_ID)
+async def test_a_server_error_stays_transient(
+    async_session_factory, mock_settings, monkeypatch
+):
+    from openhands.automation.config import clear_config_cache
 
-    result = await _dispatch(run, mock_settings, async_session_factory, api)
+    # The dispatch-retry patch requeues transient failures while retries remain;
+    # retries off exercises the terminal status_detail check at once.
+    monkeypatch.setenv("AUTOMATION_DISPATCHER_MAX_DISPATCH_RETRIES", "0")
+    clear_config_cache()
+    try:
+        api = FakeOpenHandsApi(
+            profile_start=(503, {"code": "agent_profile_store_unavailable"})
+        )
+        run = await _run(async_session_factory, agent_profile_id=PROFILE_ID)
 
-    assert result.run.status == AutomationRunStatus.FAILED
-    assert result.run.error_detail == "Failed to get execution context"
-    assert result.run.status_detail["transient"] is True
-    assert api.plain_starts == []
-    result.execute.assert_not_awaited()
+        result = await _dispatch(run, mock_settings, async_session_factory, api)
+
+        assert result.run.status == AutomationRunStatus.FAILED
+        assert result.run.error_detail == "Failed to get execution context"
+        assert result.run.status_detail["transient"] is True
+        assert api.plain_starts == []
+        result.execute.assert_not_awaited()
+    finally:
+        clear_config_cache()
 
 
 async def test_the_daily_sandbox_quota_still_skips_the_run(
