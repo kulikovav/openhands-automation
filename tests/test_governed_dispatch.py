@@ -605,7 +605,9 @@ class TestConfiguredSecretsAndRepositories:
     ):
         """A failed profile read is transient, not a terminal start error."""
         entry = {
-            key: value for key, value in TARGET_ENTRY.items() if key != "agent_profile_id"
+            key: value
+            for key, value in TARGET_ENTRY.items()
+            if key != "agent_profile_id"
         }
         monkeypatch.setenv("AUTOMATION_TARGETS", json.dumps([entry]))
         clear_config_cache()
