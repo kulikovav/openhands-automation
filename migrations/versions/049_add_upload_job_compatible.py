@@ -4,8 +4,8 @@ Existing uploads that already completed a job run are marked compatible, so
 the bundles the live targets run today keep their route. Everything else
 stays false: an undeclared bundle runs only as a conversation.
 
-Revision ID: 048
-Revises: 047
+Revision ID: 049
+Revises: 048
 Create Date: 2026-12-04
 """
 
@@ -16,8 +16,8 @@ import sqlalchemy as sa
 from alembic import op
 
 
-revision: str = "048"
-down_revision: str = "047"
+revision: str = "049"
+down_revision: str = "048"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
@@ -42,16 +42,18 @@ def _upload_id_from_path(path: str | None) -> uuid.UUID | None:
 
 
 def upgrade() -> None:
-    if "job_compatible" not in _existing_columns("tarball_uploads"):
-        op.add_column(
-            "tarball_uploads",
-            sa.Column(
-                "job_compatible",
-                sa.Boolean(),
-                nullable=False,
-                server_default=sa.false(),
-            ),
-        )
+    if "job_compatible" in _existing_columns("tarball_uploads"):
+        return
+
+    op.add_column(
+        "tarball_uploads",
+        sa.Column(
+            "job_compatible",
+            sa.Boolean(),
+            nullable=False,
+            server_default=sa.false(),
+        ),
+    )
 
     bind = op.get_bind()
     # One row per automation whose job route already completed, joined to the

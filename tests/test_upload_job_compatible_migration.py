@@ -1,4 +1,4 @@
-"""Migration 048: job compatibility on stored uploads is declared, not assumed.
+"""Migration 049: job compatibility on stored uploads is declared, not assumed.
 
 An upload already used by a completed job run is backfilled as compatible, so
 the live bundles keep working. Every other upload stays false.
@@ -81,7 +81,7 @@ def _insert_bundle(
 
 def test_completed_job_runs_backfill_their_upload_as_compatible(tmp_path):
     db_url = f"sqlite:///{tmp_path / 'job-compatible.db'}"
-    _alembic(db_url, "upgrade", "047")
+    _alembic(db_url, "upgrade", "048")
 
     with sqlite3.connect(tmp_path / "job-compatible.db") as connection:
         completed_job = _insert_bundle(
@@ -119,7 +119,7 @@ def test_completed_job_runs_backfill_their_upload_as_compatible(tmp_path):
 def test_downgrade_removes_the_declaration(tmp_path):
     db_url = f"sqlite:///{tmp_path / 'job-compatible-down.db'}"
     _alembic(db_url, "upgrade", "head")
-    _alembic(db_url, "downgrade", "047")
+    _alembic(db_url, "downgrade", "048")
 
     engine = create_engine(db_url)
     columns = {c["name"] for c in inspect(engine).get_columns("tarball_uploads")}
