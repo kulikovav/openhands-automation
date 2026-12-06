@@ -1,7 +1,7 @@
 """Keep a governed run's conversation and transcript after its sandbox stops.
 
-Revision ID: 045
-Revises: 044
+Revision ID: 046
+Revises: 045
 Create Date: 2026-11-24
 """
 
@@ -11,8 +11,8 @@ import sqlalchemy as sa
 from alembic import op
 
 
-revision: str = "045"
-down_revision: str = "044"
+revision: str = "046"
+down_revision: str = "045"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

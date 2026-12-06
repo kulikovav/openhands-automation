@@ -1,4 +1,4 @@
-"""Migration 044: automation targets and the run execution claim."""
+"""Migration 045: automation targets and the run execution claim."""
 
 import os
 import sqlite3
@@ -102,13 +102,79 @@ def test_upgrade_from_the_pre_136_fork_keeps_existing_columns(tmp_path):
 
     with sqlite3.connect(tmp_path / "legacy-fork.db") as con:
         version = con.execute("SELECT version_num FROM alembic_version").fetchone()
-    assert version == ("048",)
+    assert version == ("050",)
+
+
+def test_upgrade_from_the_136_bleenk_fork_repairs_outcome_effective_time(tmp_path):
+    db_path = str(tmp_path / "bleenk-136.db")
+    db_url = f"sqlite:///{db_path}"
+    _alembic(db_url, "upgrade", "043")
+
+    # The 1.36.0-bleenk.24 fork stamped revision 048 with its own columns, so
+    # upstream 044 (outcome effective_at) is skipped as already applied and
+    # repaired by revision 050.
+    with sqlite3.connect(db_path) as con:
+        con.execute("ALTER TABLE automations ADD COLUMN target_id VARCHAR(64)")
+        con.execute("ALTER TABLE automation_runs ADD COLUMN target_id VARCHAR(64)")
+        con.execute("ALTER TABLE automation_runs ADD COLUMN target_name VARCHAR(255)")
+        con.execute("ALTER TABLE automation_runs ADD COLUMN execution_claim JSON")
+        con.execute(
+            "ALTER TABLE automations ADD COLUMN retain_transcript BOOLEAN"
+            " NOT NULL DEFAULT 1"
+        )
+        con.execute("ALTER TABLE automation_runs ADD COLUMN execution_mode VARCHAR(16)")
+        con.execute("ALTER TABLE automation_runs ADD COLUMN execution_output JSON")
+        con.execute(
+            "ALTER TABLE tarball_uploads ADD COLUMN job_compatible BOOLEAN"
+            " NOT NULL DEFAULT 0"
+        )
+        con.execute(
+            "INSERT INTO automation_outcome_values (id, org_id, factory_id, source,"
+            " key, value_type, numeric_value, created_at)"
+            " VALUES (?,?,?,?,?,?,?,?)",
+            (
+                "e" * 32,
+                "f" * 32,
+                "a" * 32,
+                "agent",
+                "score",
+                "number",
+                2.0,
+                "2026-11-20 09:30:00.000000",
+            ),
+        )
+        con.execute("UPDATE alembic_version SET version_num = '048'")
+
+    _alembic(db_url, "upgrade", "head")
+
+    engine = create_engine(db_url)
+    inspector = inspect(engine)
+    outcome_columns = {
+        c["name"] for c in inspector.get_columns("automation_outcome_values")
+    }
+    outcome_indexes = {
+        i["name"] for i in inspector.get_indexes("automation_outcome_values")
+    }
+    engine.dispose()
+
+    assert {"effective_at", "dedupe_key", "dimensions"} <= outcome_columns
+    assert {
+        "ix_outcomes_factory_key_effective",
+        "ux_outcomes_dedupe_key",
+    } <= outcome_indexes
+
+    with sqlite3.connect(db_path) as con:
+        row = con.execute(
+            "SELECT effective_at, version_num"
+            " FROM automation_outcome_values, alembic_version"
+        ).fetchone()
+    assert row == ("2026-11-20 09:30:00.000000", "050")
 
 
 def test_downgrade_removes_target_columns(tmp_path):
     db_url = f"sqlite:///{tmp_path / 'down.db'}"
     _alembic(db_url, "upgrade", "head")
-    _alembic(db_url, "downgrade", "043")
+    _alembic(db_url, "downgrade", "044")
 
     engine = create_engine(db_url)
     inspector = inspect(engine)
