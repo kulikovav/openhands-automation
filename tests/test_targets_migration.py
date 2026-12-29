@@ -1,4 +1,4 @@
-"""Migration 045: automation targets and the run execution claim."""
+"""Migration 055: automation targets and the run execution claim."""
 
 import os
 import sqlite3
@@ -102,7 +102,7 @@ def test_upgrade_from_the_pre_136_fork_keeps_existing_columns(tmp_path):
 
     with sqlite3.connect(tmp_path / "legacy-fork.db") as con:
         version = con.execute("SELECT version_num FROM alembic_version").fetchone()
-    assert version == ("050",)
+    assert version == ("060",)
 
 
 def test_upgrade_from_the_136_bleenk_fork_repairs_outcome_effective_time(tmp_path):
@@ -112,7 +112,7 @@ def test_upgrade_from_the_136_bleenk_fork_repairs_outcome_effective_time(tmp_pat
 
     # The 1.36.0-bleenk.24 fork stamped revision 048 with its own columns, so
     # upstream 044 (outcome effective_at) is skipped as already applied and
-    # repaired by revision 050.
+    # repaired by revision 060.
     with sqlite3.connect(db_path) as con:
         con.execute("ALTER TABLE automations ADD COLUMN target_id VARCHAR(64)")
         con.execute("ALTER TABLE automation_runs ADD COLUMN target_id VARCHAR(64)")
@@ -168,13 +168,13 @@ def test_upgrade_from_the_136_bleenk_fork_repairs_outcome_effective_time(tmp_pat
             "SELECT effective_at, version_num"
             " FROM automation_outcome_values, alembic_version"
         ).fetchone()
-    assert row == ("2026-11-20 09:30:00.000000", "050")
+    assert row == ("2026-11-20 09:30:00.000000", "060")
 
 
 def test_downgrade_removes_target_columns(tmp_path):
     db_url = f"sqlite:///{tmp_path / 'down.db'}"
     _alembic(db_url, "upgrade", "head")
-    _alembic(db_url, "downgrade", "044")
+    _alembic(db_url, "downgrade", "054")
 
     engine = create_engine(db_url)
     inspector = inspect(engine)

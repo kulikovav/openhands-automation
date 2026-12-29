@@ -1,7 +1,7 @@
 """Add the job execution mode and the bounded job output artifact.
 
-Revision ID: 048
-Revises: 047
+Revision ID: 058
+Revises: 057
 Create Date: 2026-12-03
 """
 
@@ -11,8 +11,8 @@ import sqlalchemy as sa
 from alembic import op
 
 
-revision: str = "048"
-down_revision: str = "047"
+revision: str = "058"
+down_revision: str = "057"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

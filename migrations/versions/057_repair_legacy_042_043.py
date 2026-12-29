@@ -5,8 +5,8 @@ same revision numbers for its outcome migrations. Alembic therefore treated
 them as applied and skipped them. Apply them once, only where their columns
 are missing.
 
-Revision ID: 047
-Revises: 046
+Revision ID: 057
+Revises: 056
 """
 
 import importlib.util
@@ -17,8 +17,8 @@ import sqlalchemy as sa
 from alembic import op
 
 
-revision: str = "047"
-down_revision: str = "046"
+revision: str = "057"
+down_revision: str = "056"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

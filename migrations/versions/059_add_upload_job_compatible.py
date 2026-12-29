@@ -4,8 +4,8 @@ Existing uploads that already completed a job run are marked compatible, so
 the bundles the live targets run today keep their route. Everything else
 stays false: an undeclared bundle runs only as a conversation.
 
-Revision ID: 049
-Revises: 048
+Revision ID: 059
+Revises: 058
 Create Date: 2026-12-04
 """
 
@@ -16,8 +16,8 @@ import sqlalchemy as sa
 from alembic import op
 
 
-revision: str = "049"
-down_revision: str = "048"
+revision: str = "059"
+down_revision: str = "058"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

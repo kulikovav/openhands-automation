@@ -1,7 +1,7 @@
 """Add automation execution targets.
 
-Revision ID: 045
-Revises: 044
+Revision ID: 055
+Revises: 054
 Create Date: 2026-11-23
 """
 
@@ -11,8 +11,8 @@ import sqlalchemy as sa
 from alembic import op
 
 
-revision: str = "045"
-down_revision: str = "044"
+revision: str = "055"
+down_revision: str = "054"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
