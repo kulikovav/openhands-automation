@@ -102,7 +102,7 @@ def test_upgrade_from_the_pre_136_fork_keeps_existing_columns(tmp_path):
 
     with sqlite3.connect(tmp_path / "legacy-fork.db") as con:
         version = con.execute("SELECT version_num FROM alembic_version").fetchone()
-    assert version == ("060",)
+    assert version == ("061",)
 
 
 def test_upgrade_from_the_136_bleenk_fork_repairs_outcome_effective_time(tmp_path):
@@ -168,7 +168,60 @@ def test_upgrade_from_the_136_bleenk_fork_repairs_outcome_effective_time(tmp_pat
             "SELECT effective_at, version_num"
             " FROM automation_outcome_values, alembic_version"
         ).fetchone()
-    assert row == ("2026-11-20 09:30:00.000000", "060")
+    assert row == ("2026-11-20 09:30:00.000000", "061")
+
+
+def test_upgrade_from_the_139_bleenk_fork_repairs_shadowed_upstream_045_to_050(
+    tmp_path,
+):
+    db_path = str(tmp_path / "bleenk-139.db")
+    db_url = f"sqlite:///{db_path}"
+    _alembic(db_url, "upgrade", "044")
+
+    # The 1.39.0-bleenk fork stamped revision 050 with its own target, job,
+    # and repair migrations, so upstream 045-050 were skipped as already
+    # applied and repaired by revision 061.
+    with sqlite3.connect(db_path) as con:
+        con.execute("UPDATE alembic_version SET version_num = '050'")
+
+    _alembic(db_url, "upgrade", "head")
+
+    engine = create_engine(db_url)
+    inspector = inspect(engine)
+    automation_columns = {c["name"] for c in inspector.get_columns("automations")}
+    run_columns = {c["name"] for c in inspector.get_columns("automation_runs")}
+    git_sync_columns = {
+        c["name"] for c in inspector.get_columns("automation_git_sync_state")
+    }
+    factory_columns = {c["name"] for c in inspector.get_columns("factories")}
+    outcome_columns = {
+        c["name"] for c in inspector.get_columns("automation_outcome_values")
+    }
+    factory_indexes = {i["name"] for i in inspector.get_indexes("factories")}
+    automation_indexes = {
+        i["name"] for i in inspector.get_indexes("automations")
+    }
+    outcome_indexes = {
+        i["name"] for i in inspector.get_indexes("automation_outcome_values")
+    }
+    engine.dispose()
+
+    assert {"max_budget_per_run", "outcome_stream_name"} <= automation_columns
+    assert {
+        "factory_spec_automation_key",
+        "factory_spec_metadata",
+    } <= automation_columns
+    assert {"sandbox_shared", "max_budget_per_run"} <= run_columns
+    assert "dirty_generation" in git_sync_columns
+    assert {"spec_identifier", "spec_metadata", "description"} <= factory_columns
+    assert "stream_name" in outcome_columns
+    assert "ix_factories_spec_identifier" in factory_indexes
+    assert "ix_automations_factory_spec_automation_key" in automation_indexes
+    assert "ix_outcomes_factory_key_stream_created" in outcome_indexes
+
+    with sqlite3.connect(db_path) as con:
+        version = con.execute("SELECT version_num FROM alembic_version").fetchone()
+    assert version == ("061",)
 
 
 def test_downgrade_removes_target_columns(tmp_path):
