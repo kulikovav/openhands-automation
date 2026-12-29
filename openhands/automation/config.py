@@ -919,14 +919,6 @@ class ServiceSettings(BaseSettings):
         parse_targets(self.targets)
         return self
 
-    @model_validator(mode="after")
-    def validate_plugin_sources_config(self) -> "ServiceSettings":
-        """Reject a reviewable-source list that names a moving or local source."""
-        from openhands.automation.plugin_specs import parse_reviewed_plugin_sources
-
-        parse_reviewed_plugin_sources(self.plugin_sources)
-        return self
-
     @property
     def read_database_configured(self) -> bool:
         """Whether a separate read-only database target is configured."""

@@ -116,6 +116,11 @@ async def lifespan(app: FastAPI):
     """Application startup/shutdown lifecycle."""
     # Startup
     settings = get_settings()
+    # Validate AUTOMATION_PLUGIN_SOURCES once the plugin models are importable;
+    # a config validator would cycle through schemas during module import.
+    from openhands.automation.plugin_specs import parse_reviewed_plugin_sources
+
+    parse_reviewed_plugin_sources(settings.plugin_sources)
 
     # Apply the repo-wide JSON structured-logging convention
     setup_all_loggers()
