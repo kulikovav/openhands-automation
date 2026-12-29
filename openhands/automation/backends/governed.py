@@ -50,6 +50,11 @@ from openhands.automation.backends.job import (
     put_job,
 )
 from openhands.automation.config import get_config
+from openhands.automation.conversation_tags import (
+    AUTOMATION_ID_TAG,
+    AUTOMATION_RUN_ID_TAG,
+    AUTOMATION_RUNTIME_TAG,
+)
 from openhands.automation.exceptions import TarballNotFoundError
 from openhands.automation.models import Automation, AutomationRun, AutomationRunStatus
 from openhands.automation.plugin_secrets import PluginSourceSecrets
@@ -90,11 +95,6 @@ from openhands.automation.utils.tarball_validation import (
     stored_upload_job_compatible,
 )
 from openhands.automation.utils.time import ensure_utc, utcnow
-from openhands.sdk.automation import (
-    AUTOMATION_ID_TAG,
-    AUTOMATION_RUN_ID_TAG,
-    AUTOMATION_RUNTIME_TAG,
-)
 from openhands.sdk.plugin import PluginSourceError
 from openhands.sdk.secret import LookupSecret, SecretValue
 from openhands.workspace import RepoSource

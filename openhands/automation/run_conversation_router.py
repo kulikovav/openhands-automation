@@ -34,6 +34,7 @@ from openhands.automation.backends.governed import (
     _governed_plugin_sources,
 )
 from openhands.automation.config import get_config
+from openhands.automation.conversation_tags import AUTOMATION_ID_TAG
 from openhands.automation.db import get_session
 from openhands.automation.models import Automation, AutomationRun
 from openhands.automation.plugin_specs import (
@@ -50,7 +51,6 @@ from openhands.automation.targets import (
     resolve_target,
 )
 from openhands.automation.utils.kv import KVTokenError, verify_kv_token
-from openhands.sdk.automation import AUTOMATION_ID_TAG
 from openhands.sdk.secret import SecretValue
 
 

@@ -28,6 +28,11 @@ from openhands.automation.backends.governed import (
     release_conversation,
 )
 from openhands.automation.config import ServiceSettings, clear_config_cache
+from openhands.automation.conversation_tags import (
+    AUTOMATION_ID_TAG,
+    AUTOMATION_RUN_ID_TAG,
+    AUTOMATION_RUNTIME_TAG,
+)
 from openhands.automation.dispatcher import _execute_run, _requeue_transient_failure
 from openhands.automation.models import (
     Automation,
@@ -46,11 +51,6 @@ from openhands.automation.utils.kv import verify_kv_token
 from openhands.automation.utils.tarball_validation import build_internal_url
 from openhands.automation.utils.time import utcnow
 from openhands.automation.watchdog import reconcile_governed_runs
-from openhands.sdk.automation import (
-    AUTOMATION_ID_TAG,
-    AUTOMATION_RUN_ID_TAG,
-    AUTOMATION_RUNTIME_TAG,
-)
 from tests.private_git_server import PrivateGitServer, SecretStoreServer, make_bare_repo
 
 

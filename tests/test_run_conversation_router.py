@@ -16,6 +16,7 @@ import pytest
 from openhands.automation.app import app
 from openhands.automation.auth import get_http_client
 from openhands.automation.config import clear_config_cache
+from openhands.automation.conversation_tags import AUTOMATION_ID_TAG
 from openhands.automation.db import get_session
 from openhands.automation.models import (
     Automation,
@@ -24,7 +25,6 @@ from openhands.automation.models import (
 )
 from openhands.automation.utils.kv import create_kv_token
 from openhands.automation.utils.time import utcnow
-from openhands.sdk.automation import AUTOMATION_ID_TAG
 
 
 TEST_USER_ID = uuid.UUID("12345678-1234-5678-1234-567812345678")
